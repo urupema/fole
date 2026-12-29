@@ -240,7 +240,8 @@ Health changes do not silently discard ownership. Assignment is a local
 contract and does not configure IOMMU groups, drivers, reset behavior, or a
 hypervisor device backend. The manager persists device assignment metadata and
 requires the backend to validate it before start and during recovery. QEMU
-currently rejects non-empty device assignments.
+rejects non-empty device assignments unless the VM was configured with matching
+vhost-user devices, described below.
 
 Provider-created partitions may be represented by distinct inventory IDs when
 the provider exposes those resources. The ledger does not implement mediated
@@ -267,7 +268,7 @@ Each device has its own demand, and a demand for one does not change another.
 If one VM owns several demanded devices, each demand issues its own stop action,
 and stopping that VM necessarily affects all of its devices.
 
-This protocol is in-memory bookkeeping, not a hardware operation. It provides no
+The ledger protocol is in-memory bookkeeping, not a hardware operation. It provides no
 GPU memory confidentiality, memory clearing, driver reset, PCI detach, guest
 checkpointing, QEMU hot-unplug, or hardware safety. Provider adapters own those
 operations and must confirm only after completing what their hardware requires.
@@ -281,14 +282,54 @@ ledger: consumers must also prevent it from starting a VM whose device is
 demanded or in host use. Demands do not survive a process restart, after which
 consumers must treat the device state as unknown.
 
-Acceptance evidence for this slice includes inventory validation, atomic
+The QEMU adapter implements one step toward a provider adapter: paravirtual
+vhost-user PCI devices and their runtime removal.
+
+- `configure_vm_with_vhost_user_devices` registers devices beside the existing
+  launch configuration. Each must match exactly one persisted assignment on both
+  inventory and guest IDs. Models are limited to `vhost-user-*-pci` names, and
+  sockets to distinct absolute paths. Optional VirtIO ID and queue geometry must
+  be provided together with nonzero values. The QEMU test-device model requires
+  those options and is used by the fork integration test.
+- The VM gets shared `memfd` memory, because the backend process maps guest
+  memory. **That process can read and write all guest RAM** and must be trusted by
+  the guest's owner. Each device gets its own PCI Express root port, because the
+  root bus does not support unplug.
+- `request_device_unplug` sends QMP `device_del` and succeeds only after both the
+  command's own response and a `DEVICE_DELETED` event whose `device` field equals
+  the guest device ID. Command acceptance alone is not removal. QEMU's events for
+  internal child devices carry no ID and are ignored.
+- QMP errors, guest rejection, malformed messages, disconnects, and timeouts are
+  errors. A timed-out request stays pending in QEMU. If its event arrives later
+  on the same session, repeating the request succeeds. If the session was lost,
+  removal cannot be confirmed and the caller must treat it as unknown.
+
+Whether a model can be unplugged is QEMU's decision. **QEMU 11.1.4 starts
+`vhost-user-gpu-pci` but refuses to unplug it**, so host-priority preemption of
+that model still requires stopping the VM.
+
+Removal means only that QEMU deleted the guest device. It is not evidence of a
+guest checkpoint, backend process shutdown, GPU memory clearing or reset, safe
+host GPU reuse, or confidentiality. The operation does not touch the preemption
+ledger or persisted assignments, and is not sufficient grounds for
+`confirm_quiesced`.
+
+`tests/qemu_device_contract.rs` covers configuration and mapping, and drives the
+QMP protocol with a scripted peer. With real QEMU it confirms removal of a
+`vhost-user-blk-pci` device by a small guest that acknowledges ejection, a
+timeout with a halted guest, and start plus refused unplug for
+`vhost-user-gpu-pci`. The custom QEMU fork test also confirms removal of its
+`vhost-user-test-device-pci` model with explicit VirtIO ID and queue settings.
+No physical GPU or full guest operating system was tested.
+
+Acceptance evidence for the assignment and ledger slice includes inventory validation, atomic
 assignment, exclusivity, readiness, release, and ownership retention after a
 health change. `tests/device_preemption_contract.rs` covers grace limits, the
 deadline edge, repeated demands, mismatched and stale confirmations, the single
 stop action, cancellation, device independence, and reservation until host use
 ends. These tests use synthetic instants and no hardware. Remaining work includes
-manager and backend integration of preemption, a real provider adapter, reset and
-recovery, provider capability contracts, and scheduling. Hardware-specific claims
+manager integration of preemption, backend process supervision, a complete
+provider adapter that can establish quiescence, reset and recovery, provider capability contracts, and scheduling. Hardware-specific claims
 require integration reports for each supported path.
 
 ### Phase 9 — confidential execution and attestation — planned
@@ -320,8 +361,8 @@ hardware and software support evidence.
 The implemented foundation includes phases 1 and 2, admission plus local
 monotonic lease tracking and batch reconciliation from phase 4, the initial
 capability-validation contract from phase 3, and device ownership and preemption
-bookkeeping from phase 8. It has no background polling,
+bookkeeping plus QEMU vhost-user launch and unplug from phase 8. It has no background polling,
 durable lease provider, boot integration, KVM capability ioctl verification,
-capability attestation, gateway enforcement, hardware device assignment, GPU sharing,
+capability attestation, gateway enforcement, physical device passthrough, GPU sharing,
 or confidential-memory launch implementation. Those boundaries remain explicit
 until their contracts and hardware evidence are implemented.

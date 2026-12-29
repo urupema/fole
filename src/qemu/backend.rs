@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 
 use super::{
-    build_arguments_for_attachments, validate_network_for_launch, validate_storage_for_launch,
-    QemuConfigError, QemuLaunchConfig,
+    build_arguments_for_devices,
+    qmp::{QmpConnectError, QmpError, QmpSession},
+    validate_devices_for_launch, validate_network_for_launch, validate_storage_for_launch,
+    QemuConfigError, QemuLaunchConfig, QemuVhostUserDeviceConfig,
 };
 use crate::network::NetworkAttachment;
 use crate::{
@@ -31,11 +33,19 @@ pub enum QemuBackendError {
     Qmp(String),
     /// QEMU process lifecycle operation failed.
     Process(String),
+    /// No live QEMU process was found for this VM identity.
+    NotRunning { vm_id: u64 },
+    /// The VM has no vhost-user device with this guest device identity.
+    DeviceNotConfigured { vm_id: u64, guest_device_id: String },
+    /// QEMU reported that the guest rejected the unplug request.
+    DeviceUnplugRejected { vm_id: u64, guest_device_id: String },
+    /// Removal was not confirmed in time. The guest may still complete it later.
+    DeviceUnplugTimeout { vm_id: u64, guest_device_id: String },
 }
 
 struct ManagedProcess {
     child: Option<std::process::Child>,
-    qmp: std::os::unix::net::UnixStream,
+    qmp: QmpSession,
 }
 
 /// Owns QEMU launch configurations and QMP sessions.
@@ -45,6 +55,7 @@ struct ManagedProcess {
 pub struct QemuBackend {
     runtime_directory: PathBuf,
     configurations: std::collections::BTreeMap<u64, QemuLaunchConfig>,
+    vhost_user_devices: std::collections::BTreeMap<u64, Vec<QemuVhostUserDeviceConfig>>,
     processes: std::collections::BTreeMap<u64, ManagedProcess>,
     shutdown_timeout: std::time::Duration,
 }
@@ -55,6 +66,7 @@ impl QemuBackend {
         Self {
             runtime_directory,
             configurations: std::collections::BTreeMap::new(),
+            vhost_user_devices: std::collections::BTreeMap::new(),
             processes: std::collections::BTreeMap::new(),
             shutdown_timeout: std::time::Duration::from_secs(30),
         }
@@ -79,6 +91,95 @@ impl QemuBackend {
         Ok(())
     }
 
+    /// Associates a VM identity with a launch configuration and vhost-user PCI devices.
+    ///
+    /// Each device must match one persisted [`DeviceAssignment`] on both its
+    /// inventory and guest identities, or validation and start fail. Devices
+    /// require a Linux host and a PCI Express machine such as `q35`. Their
+    /// backend processes must already be listening when the VM starts.
+    pub fn configure_vm_with_vhost_user_devices(
+        &mut self,
+        vm_id: u64,
+        config: QemuLaunchConfig,
+        devices: Vec<QemuVhostUserDeviceConfig>,
+    ) -> Result<(), QemuBackendError> {
+        self.configure_vm(vm_id, config)?;
+        self.vhost_user_devices.insert(vm_id, devices);
+        Ok(())
+    }
+
+    /// Requests hot-unplug of one configured vhost-user device and waits for removal.
+    ///
+    /// Success means that QEMU emitted `DEVICE_DELETED` for exactly this guest
+    /// device ID on the current QMP session. Repeating a confirmed request
+    /// succeeds without contacting QEMU again. The guest must cooperate, and a
+    /// timed-out request stays pending, so the device may still be removed later.
+    /// An event delivered while no session was attached cannot be recovered.
+    ///
+    /// QEMU decides which models can be unplugged. QEMU 11.1.4 refuses
+    /// `vhost-user-gpu-pci`, which is returned as [`QemuBackendError::Qmp`]. Stop
+    /// the VM to detach a device that cannot be unplugged.
+    ///
+    /// Success says only that QEMU removed the guest device. It does not mean that
+    /// the guest checkpointed, that the vhost-user backend process stopped, that
+    /// GPU memory was cleared or reset, or that the host can safely or privately
+    /// reuse the GPU. It is not sufficient grounds for
+    /// [`confirm_quiesced`](crate::device::DeviceAssignmentLedger::confirm_quiesced).
+    /// Persisted assignments and launch configuration are unchanged, so the next
+    /// start attaches the device again.
+    ///
+    /// This call blocks for up to `timeout`, plus a short liveness check.
+    pub fn request_device_unplug(
+        &mut self,
+        vm_id: u64,
+        guest_device_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), QemuBackendError> {
+        if !self.configurations.contains_key(&vm_id) {
+            return Err(QemuBackendError::UnknownVm { vm_id });
+        }
+        if !self
+            .vhost_user_devices_for(vm_id)
+            .iter()
+            .any(|device| device.id == guest_device_id)
+        {
+            return Err(QemuBackendError::DeviceNotConfigured {
+                vm_id,
+                guest_device_id: guest_device_id.to_owned(),
+            });
+        }
+        if !self.is_running(vm_id)? {
+            return Err(QemuBackendError::NotRunning { vm_id });
+        }
+        let process = self
+            .processes
+            .get_mut(&vm_id)
+            .ok_or(QemuBackendError::NotRunning { vm_id })?;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| QemuBackendError::Qmp("unplug timeout is out of range".into()))?;
+        process
+            .qmp
+            .unplug(guest_device_id, deadline)
+            .map_err(|error| match error {
+                QmpError::Timeout => QemuBackendError::DeviceUnplugTimeout {
+                    vm_id,
+                    guest_device_id: guest_device_id.to_owned(),
+                },
+                QmpError::UnplugRejected => QemuBackendError::DeviceUnplugRejected {
+                    vm_id,
+                    guest_device_id: guest_device_id.to_owned(),
+                },
+                error => QemuBackendError::Qmp(error.to_string()),
+            })
+    }
+
+    fn vhost_user_devices_for(&self, vm_id: u64) -> &[QemuVhostUserDeviceConfig] {
+        self.vhost_user_devices
+            .get(&vm_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Checks process liveness and removes stale process and socket records.
     pub fn is_running(&mut self, vm_id: u64) -> Result<bool, QemuBackendError> {
         self.check_runtime_directory()?;
@@ -94,7 +195,7 @@ impl QemuBackend {
                     Err(error) => return Err(QemuBackendError::Process(error.to_string())),
                 }
             }
-            return match qmp_execute(&mut process.qmp, "query-version") {
+            return match process.qmp.execute("query-version") {
                 Ok(()) => Ok(true),
                 Err(error) if error.is_disconnect() => {
                     self.processes.remove(&vm_id);
@@ -111,7 +212,7 @@ impl QemuBackend {
         {
             return Ok(false);
         }
-        match qmp_connect(&socket) {
+        match QmpSession::connect(&socket) {
             Ok(qmp) => {
                 self.processes
                     .insert(vm_id, ManagedProcess { child: None, qmp });
@@ -209,6 +310,11 @@ impl crate::manager::VmBackend for QemuBackend {
     }
 
     fn validate_devices(&self, vm_id: u64, devices: &[DeviceAssignment]) -> Result<(), String> {
+        let configured = self.vhost_user_devices_for(vm_id);
+        if !configured.is_empty() {
+            return validate_devices_for_launch(configured, devices)
+                .map_err(|error| error.to_string());
+        }
         if devices.is_empty() {
             return Ok(());
         }
@@ -250,9 +356,16 @@ impl crate::manager::VmBackend for QemuBackend {
         let socket_text = socket
             .to_str()
             .ok_or_else(|| QemuBackendError::InvalidRuntimePath(socket.clone()).to_string())?;
-        let arguments =
-            build_arguments_for_attachments(launch, resources, socket_text, storage, networks)
-                .map_err(|error| QemuBackendError::Config(error).to_string())?;
+        let arguments = build_arguments_for_devices(
+            launch,
+            resources,
+            socket_text,
+            storage,
+            networks,
+            self.vhost_user_devices_for(vm_id),
+            devices,
+        )
+        .map_err(|error| QemuBackendError::Config(error).to_string())?;
         let mut process = Command::new(&launch.executable)
             .args(arguments)
             .stdin(Stdio::null())
@@ -273,7 +386,7 @@ impl crate::manager::VmBackend for QemuBackend {
                 ))
                 .to_string());
             }
-            if let Ok(qmp) = qmp_connect(&socket) {
+            if let Ok(qmp) = QmpSession::connect(&socket) {
                 self.processes.insert(
                     vm_id,
                     ManagedProcess {
@@ -301,11 +414,12 @@ impl crate::manager::VmBackend for QemuBackend {
         if !self.is_running(vm_id).map_err(|error| error.to_string())? {
             return Ok(());
         }
-        qmp_execute(
-            &mut self.processes.get_mut(&vm_id).unwrap().qmp,
-            "system_powerdown",
-        )
-        .map_err(|error| QemuBackendError::Qmp(error.to_string()).to_string())?;
+        self.processes
+            .get_mut(&vm_id)
+            .unwrap()
+            .qmp
+            .execute("system_powerdown")
+            .map_err(|error| QemuBackendError::Qmp(error.to_string()).to_string())?;
         let deadline = Instant::now() + self.shutdown_timeout;
         loop {
             let managed = self
@@ -324,7 +438,7 @@ impl crate::manager::VmBackend for QemuBackend {
         }
 
         let managed = self.processes.get_mut(&vm_id).unwrap();
-        let _ = qmp_execute(&mut managed.qmp, "quit");
+        let _ = managed.qmp.execute("quit");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let managed = self
@@ -354,7 +468,7 @@ impl crate::manager::VmBackend for QemuBackend {
         if !self.is_running(vm_id).map_err(|error| error.to_string())? {
             return Ok(());
         }
-        let quit_result = qmp_execute(&mut self.processes.get_mut(&vm_id).unwrap().qmp, "quit");
+        let quit_result = self.processes.get_mut(&vm_id).unwrap().qmp.execute("quit");
         if let Err(error) = quit_result {
             let process = self.processes.get_mut(&vm_id).unwrap();
             if let Some(child) = process.child.as_mut() {
@@ -402,96 +516,6 @@ impl crate::manager::VmBackend for QemuBackend {
     }
 }
 
-#[cfg(unix)]
-fn qmp_connect(path: &std::path::Path) -> Result<std::os::unix::net::UnixStream, QmpConnectError> {
-    use std::{os::unix::net::UnixStream, time::Duration};
-
-    let mut stream = UnixStream::connect(path).map_err(|error| {
-        if matches!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-        ) {
-            QmpConnectError::NotListening
-        } else {
-            QmpConnectError::Other(error.to_string())
-        }
-    })?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|error| QmpConnectError::Other(error.to_string()))?;
-    let greeting =
-        qmp_read_line(&mut stream).map_err(|error| QmpConnectError::Other(error.to_string()))?;
-    if !greeting.contains("\"QMP\"") {
-        return Err(QmpConnectError::Other("invalid QMP greeting".into()));
-    }
-    qmp_execute(&mut stream, "qmp_capabilities")
-        .map_err(|error| QmpConnectError::Other(error.to_string()))?;
-    Ok(stream)
-}
-
-#[derive(Debug)]
-enum QmpConnectError {
-    NotListening,
-    Other(String),
-}
-
-#[derive(Debug)]
-enum QmpError {
-    Io(std::io::ErrorKind, String),
-    InvalidUtf8(String),
-    Response(String),
-}
-
-impl QmpError {
-    fn is_disconnect(&self) -> bool {
-        matches!(
-            self,
-            Self::Io(
-                std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::NotConnected,
-                _
-            )
-        )
-    }
-}
-
-impl std::fmt::Display for QmpError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(_, message) | Self::InvalidUtf8(message) | Self::Response(message) => {
-                formatter.write_str(message)
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn qmp_wait_for_return(stream: &mut std::os::unix::net::UnixStream) -> Result<(), QmpError> {
-    loop {
-        let response = qmp_read_line(stream)?;
-        if response.contains("\"error\"") {
-            return Err(QmpError::Response(response));
-        }
-        if response.contains("\"return\"") {
-            return Ok(());
-        }
-    }
-}
-
-#[cfg(unix)]
-fn qmp_execute(stream: &mut std::os::unix::net::UnixStream, command: &str) -> Result<(), QmpError> {
-    use std::io::Write;
-
-    let request = format!("{{\"execute\":\"{command}\"}}\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|error| QmpError::Io(error.kind(), error.to_string()))?;
-    qmp_wait_for_return(stream)
-}
-
 fn process_exited(process: &mut ManagedProcess) -> Result<bool, QemuBackendError> {
     if let Some(child) = process.child.as_mut() {
         child
@@ -499,29 +523,11 @@ fn process_exited(process: &mut ManagedProcess) -> Result<bool, QemuBackendError
             .map(|status| status.is_some())
             .map_err(|error| QemuBackendError::Process(error.to_string()))
     } else {
-        match qmp_execute(&mut process.qmp, "query-version") {
+        match process.qmp.execute("query-version") {
             Ok(()) => Ok(false),
             Err(error) if error.is_disconnect() => Ok(true),
             Err(error) => Err(QemuBackendError::Qmp(error.to_string())),
         }
-    }
-}
-
-#[cfg(unix)]
-fn qmp_read_line(stream: &mut std::os::unix::net::UnixStream) -> Result<String, QmpError> {
-    use std::io::Read;
-
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        stream
-            .read_exact(&mut byte)
-            .map_err(|error| QmpError::Io(error.kind(), error.to_string()))?;
-        if byte[0] == b'\n' {
-            return String::from_utf8(line)
-                .map_err(|error| QmpError::InvalidUtf8(error.to_string()));
-        }
-        line.push(byte[0]);
     }
 }
 

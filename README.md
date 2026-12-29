@@ -96,10 +96,28 @@ integrate those operations and prevent manager starts while a device is
 demanded or in host use.
 
 The manager persists device assignment metadata and asks the backend to
-validate it before start and during recovery. QEMU currently rejects
-non-empty device assignments. Hardware discovery, IOMMU configuration, device
-reset, mediated sharing, and scheduling require provider-specific
-implementations and evidence.
+validate it before start and during recovery. By default QEMU rejects non-empty
+device assignments. Hardware discovery, IOMMU configuration, device reset,
+mediated sharing, and scheduling require provider-specific implementations and
+evidence.
+
+`QemuBackend::configure_vm_with_vhost_user_devices` adds paravirtual vhost-user
+PCI devices to a QEMU VM. Each `QemuVhostUserDeviceConfig` must match one
+persisted assignment on both its inventory and guest device IDs. This needs a
+Linux host, a PCI Express machine such as `q35`, and a vhost-user backend
+process that the consumer starts and supervises. It is not physical PCI
+passthrough. Models that need a VirtIO ID and queue geometry can set
+`virtio_device_id`, `queue_count`, and `queue_size` together. Those values must
+be nonzero. QEMU's `vhost-user-test-device-pci` model requires all three.
+
+`QemuBackend::request_device_unplug` asks QEMU to remove such a device and
+succeeds only after the `DEVICE_DELETED` event for that exact guest device ID.
+The guest must cooperate, so callers need a fallback such as stopping the VM.
+QEMU 11.1.4 refuses to unplug `vhost-user-gpu-pci`, so stopping the VM is the
+only way to detach that model. Successful removal says nothing about guest
+checkpoints, backend process shutdown, GPU memory clearing or reset, safe host
+reuse, or confidentiality. It does not update persisted assignments or the
+preemption ledger, and is not enough to call `confirm_quiesced`.
 
 ## Basic use
 
@@ -125,10 +143,20 @@ cargo doc --locked --no-deps
 Most contract tests need no hypervisor or host privileges. Real QEMU lifecycle
 tests run when `FOLE_QEMU_BINARY` points to a system emulator executable. The
 test suite uses no external Rust crates.
-KVM integration runs when `/dev/kvm` is accessible.
+KVM integration runs when `/dev/kvm` is accessible. The vhost-user tests also need
+`qemu-storage-daemon` beside the emulator, and the GPU model test needs QEMU's
+`vhost-user-gpu` program. Tests skip when those programs are absent.
 
 ```sh
 FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked
+```
+
+The QEMU fork test-device integration can be run separately.
+
+```sh
+FOLE_QEMU_FORK_BINARY=/path/to/qemu-system-x86_64 \
+  cargo test --locked --offline --test qemu_device_contract \
+  real_qemu_fork_test_device_can_be_confirmed_unplugged
 ```
 
 ## License

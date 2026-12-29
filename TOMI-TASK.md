@@ -38,7 +38,7 @@ does not store backend launch configuration, guest disks, or secrets. Consumers 
 launch data before restoring a manager. QEMU reattachment uses the existing
 per-VM QMP socket on Unix hosts. Concurrent managers sharing one runtime
 directory or state file are not coordinated. Resource accounting currently
-covers vCPU and memory requests. GPU/PCI device assignment and host bridge
+covers vCPU and memory requests. Physical GPU/PCI passthrough and host bridge
 creation remain outside this foundational slice. QEMU supports
 multiple block devices plus user networking or a pre-existing tap interface.
 Other backend adapters remain outside this slice. The compiling
@@ -172,7 +172,7 @@ Limit: no physical inventory discovery, IOMMU or driver setup, device reset,
 mediated GPU sharing, scheduling, or confidential GPU support is implemented.
 Preemption bookkeeping was added in the next slice.
 
-## Current slice — host-priority device preemption
+## Previous slice — host-priority device preemption
 
 Contract: the host has priority for a guest-owned device. A demand gives the
 guest at most five seconds to checkpoint, on a fixed monotonic deadline that
@@ -208,5 +208,50 @@ ledger cannot verify an adapter's confirmation. Consumers must poll by the
 deadline, perform and retry the stop, and keep `HypervisorManager` from starting
 a VM whose device is demanded or in host use. Demands are lost on restart.
 
-Next: integrate preemption with the manager and a real provider adapter. Phase 8
-remains in progress.
+The next slice added a QEMU step toward the provider adapter.
+
+## Current slice — QEMU vhost-user devices and confirmed unplug
+
+Contract: a VM may be configured with vhost-user PCI devices, each matching one
+persisted `DeviceAssignment` on inventory ID and guest ID. Any other non-empty
+assignment is still rejected. `request_device_unplug` succeeds only after QEMU
+accepts `device_del` and emits `DEVICE_DELETED` for exactly that guest device ID.
+
+Files: `src/qemu/mod.rs` (configuration, validation, arguments),
+`src/qemu/backend.rs` (registration, unplug operation), new `src/qemu/qmp.rs`
+(session, parser, correlation), and `tests/qemu_device_contract.rs`. No
+dependency was added. `QemuLaunchConfig` and existing functions keep their
+signatures, so no call site changed. `QemuConfigError` and `QemuBackendError`
+gained variants, so exhaustive matches in consumers need new arms. All QMP
+commands now use the session: responses are matched by command ID and each
+command has a two-second total deadline.
+
+RED: `cargo test --locked --offline --test qemu_device_contract` first failed to
+compile because the API did not exist. With logic-free stubs, 21 of 22 contract
+tests and the command-encoding unit test failed. The remaining test checks that
+existing arguments are unchanged.
+
+GREEN: the same tests passed after implementation. The GPU model test was added
+afterwards to record observed QEMU behavior, so it has no RED.
+`FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked --offline`
+passed 185 tests, up from 161. Also passed `cargo fmt --check`,
+`cargo check --locked --offline --all-targets`,
+`cargo clippy --locked --offline --all-targets -- -D warnings`,
+`cargo doc --locked --offline --no-deps`,
+`cargo package --locked --offline --allow-dirty`, `git diff --check`, and a local
+AICP syntax checker that is not part of this repository.
+
+Real QEMU 11.1.4 evidence: a `vhost-user-blk-pci` device served by
+`qemu-storage-daemon` was removed after a small guest acknowledged ejection, and
+the request timed out with a halted guest. `vhost-user-gpu-pci` started with
+QEMU's `vhost-user-gpu` backend, but QEMU refused its unplug with "does not
+support hotplugging". Freeing that model still requires stopping the VM.
+
+Limit: removal does not show a guest checkpoint, backend process shutdown, GPU
+memory clearing or reset, safe host GPU reuse, or confidentiality. It does not
+change the ledger or persisted assignments. The backend process can access all
+guest RAM. No physical GPU or full guest operating system was tested. Removal
+that completes while no QMP session is attached cannot be confirmed.
+
+Next: integrate preemption with the manager, supervise backend processes, and
+define the evidence needed to confirm quiescence. Phase 8 remains in progress.

@@ -3,6 +3,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use crate::{
+    device::{validate_device_assignments, DeviceAssignment, DeviceAssignmentError},
     network::{validate_network_attachments, NetworkAttachment, NetworkAttachmentError},
     storage::{
         validate_storage_attachments, StorageAccess, StorageAttachment, StorageAttachmentError,
@@ -10,6 +11,8 @@ use crate::{
     },
     validate_vm, VmConfig, VmConfigError,
 };
+
+const SHARED_MEMORY_ID: &str = "fole-shared-memory";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskFormat {
@@ -63,6 +66,29 @@ pub struct QemuNetworkConfig {
     pub backend: QemuNetworkBackend,
 }
 
+/// A paravirtual PCI device served by an existing vhost-user backend process.
+///
+/// This is not physical PCI passthrough. The consumer starts, supervises, and
+/// stops the backend process and controls access to its socket. Models that need
+/// options other than a chardev, such as `vhost-user-fs-pci`, are not supported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuVhostUserDeviceConfig {
+    /// Consumer-owned inventory identity, equal to `DeviceAssignment::device_id`.
+    pub device_id: String,
+    /// Stable guest device identity, equal to `DeviceAssignment::guest_device_id`.
+    pub id: String,
+    /// QEMU device model of the form `vhost-user-*-pci`, such as `vhost-user-gpu-pci`.
+    pub model: String,
+    /// Absolute path of the backend's listening Unix socket.
+    pub socket: PathBuf,
+    /// VirtIO device identifier required by some vhost-user device models.
+    pub virtio_device_id: Option<u16>,
+    /// Number of virtqueues for models that require an explicit queue layout.
+    pub queue_count: Option<u16>,
+    /// Queue size for models that require an explicit queue layout.
+    pub queue_size: Option<u16>,
+}
+
 /// Immutable inputs used to construct one QEMU process command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QemuLaunchConfig {
@@ -112,6 +138,18 @@ pub enum QemuConfigError {
     InvalidNetworkAttachments(NetworkAttachmentError),
     /// Launch interfaces and persisted network attachments do not match.
     NetworkDeviceMismatch,
+    /// Device assignment identities failed validation.
+    InvalidDeviceAssignments(DeviceAssignmentError),
+    /// Launch devices and persisted device assignments do not match.
+    DeviceAssignmentMismatch,
+    /// Device model is not a plain `vhost-user-*-pci` name.
+    InvalidVhostUserModel(String),
+    /// Backend socket of this guest device is not an absolute, printable UTF-8 path.
+    InvalidVhostUserSocket(String),
+    /// Backend socket of this guest device already serves another device.
+    DuplicateVhostUserSocket(String),
+    /// VirtIO ID and queue settings must be supplied together and be nonzero.
+    InvalidVhostUserQueueConfig(String),
 }
 
 impl std::fmt::Display for QemuConfigError {
@@ -127,7 +165,7 @@ pub fn build_arguments(
     resources: VmConfig,
     qmp_path: &str,
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    build_arguments_inner(launch, resources, qmp_path, None, None)
+    build_arguments_inner(launch, resources, qmp_path, None, None, &[])
 }
 
 /// Builds QEMU arguments and applies persisted storage roles and access policy.
@@ -137,7 +175,7 @@ pub fn build_arguments_for_storage(
     qmp_path: &str,
     storage: &[StorageAttachment],
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    build_arguments_inner(launch, resources, qmp_path, Some(storage), None)
+    build_arguments_inner(launch, resources, qmp_path, Some(storage), None, &[])
 }
 
 /// Builds QEMU arguments and validates persisted storage and network bindings.
@@ -148,7 +186,28 @@ pub fn build_arguments_for_attachments(
     storage: &[StorageAttachment],
     networks: &[NetworkAttachment],
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    build_arguments_inner(launch, resources, qmp_path, Some(storage), Some(networks))
+    build_arguments_for_devices(launch, resources, qmp_path, storage, networks, &[], &[])
+}
+
+/// Builds QEMU arguments with vhost-user devices bound to persisted assignments.
+pub fn build_arguments_for_devices(
+    launch: &QemuLaunchConfig,
+    resources: VmConfig,
+    qmp_path: &str,
+    storage: &[StorageAttachment],
+    networks: &[NetworkAttachment],
+    vhost_user_devices: &[QemuVhostUserDeviceConfig],
+    devices: &[DeviceAssignment],
+) -> Result<Vec<OsString>, QemuConfigError> {
+    validate_devices_for_launch(vhost_user_devices, devices)?;
+    build_arguments_inner(
+        launch,
+        resources,
+        qmp_path,
+        Some(storage),
+        Some(networks),
+        vhost_user_devices,
+    )
 }
 
 fn build_arguments_inner(
@@ -157,6 +216,7 @@ fn build_arguments_inner(
     qmp_path: &str,
     storage: Option<&[StorageAttachment]>,
     networks: Option<&[NetworkAttachment]>,
+    vhost_user_devices: &[QemuVhostUserDeviceConfig],
 ) -> Result<Vec<OsString>, QemuConfigError> {
     validate_vm(&resources).map_err(QemuConfigError::InvalidResources)?;
     if let Some(storage) = storage {
@@ -173,7 +233,7 @@ fn build_arguments_inner(
     let mut ids = std::collections::BTreeSet::new();
     for disk in &launch.disks {
         validate_device_id(&disk.id)?;
-        if !ids.insert(disk.id.as_str()) {
+        if !ids.insert(disk.id.clone()) {
             return Err(QemuConfigError::DuplicateDeviceId(disk.id.clone()));
         }
         let disk_path = disk
@@ -186,7 +246,7 @@ fn build_arguments_inner(
     }
     for network in &launch.networks {
         validate_device_id(&network.id)?;
-        if !ids.insert(network.id.as_str()) {
+        if !ids.insert(network.id.clone()) {
             return Err(QemuConfigError::DuplicateDeviceId(network.id.clone()));
         }
         validate_name(&network.model)
@@ -203,11 +263,26 @@ fn build_arguments_inner(
         }
     }
 
+    for device in vhost_user_devices {
+        for id in [device.id.clone(), format!("{}-port", device.id)] {
+            if ids.contains(&id) {
+                return Err(QemuConfigError::DuplicateDeviceId(id));
+            }
+            ids.insert(id);
+        }
+    }
+
+    // A vhost-user backend maps guest memory, so that memory must be shareable.
+    let machine = if vhost_user_devices.is_empty() {
+        launch.machine.clone()
+    } else {
+        format!("{},memory-backend={SHARED_MEMORY_ID}", launch.machine)
+    };
     let mut arguments: Vec<OsString> = vec![
         "-no-user-config".into(),
         "-nodefaults".into(),
         "-machine".into(),
-        launch.machine.clone().into(),
+        machine.into(),
         "-accel".into(),
         match launch.accelerator {
             QemuAccelerator::Tcg => "tcg".into(),
@@ -275,6 +350,47 @@ fn build_arguments_inner(
             format!("{},netdev={},id={}", network.model, network.id, network.id).into(),
         ]);
     }
+    if !vhost_user_devices.is_empty() {
+        arguments.extend([
+            "-object".into(),
+            format!(
+                "memory-backend-memfd,id={SHARED_MEMORY_ID},size={}M,share=on",
+                resources.memory_mib
+            )
+            .into(),
+        ]);
+    }
+    for (index, device) in vhost_user_devices.iter().enumerate() {
+        let QemuVhostUserDeviceConfig { id, model, .. } = device;
+        let socket = vhost_user_socket(device)?.replace(',', ",,");
+        let queue_options = match (
+            device.virtio_device_id,
+            device.queue_count,
+            device.queue_size,
+        ) {
+            (None, None, None) => String::new(),
+            (Some(virtio_id), Some(queue_count), Some(queue_size))
+                if virtio_id != 0 && queue_count != 0 && queue_size != 0 =>
+            {
+                format!(",virtio-id={virtio_id},num_vqs={queue_count},vq_size={queue_size}")
+            }
+            _ => return Err(QemuConfigError::InvalidVhostUserQueueConfig(id.clone())),
+        };
+        // The root bus of PCI Express machines does not support unplug, so each
+        // device sits behind its own root port.
+        arguments.extend([
+            "-chardev".into(),
+            format!("socket,id={id}-chardev,path={socket}").into(),
+            "-device".into(),
+            format!(
+                "pcie-root-port,id={id}-port,bus=pcie.0,chassis={}",
+                index + 1
+            )
+            .into(),
+            "-device".into(),
+            format!("{model},chardev={id}-chardev,id={id},bus={id}-port{queue_options}").into(),
+        ]);
+    }
     arguments.extend([
         "-qmp".into(),
         format!("unix:{qmp_path},server=on,wait=off").into(),
@@ -321,6 +437,66 @@ fn validate_network_for_launch(
     Ok(())
 }
 
+fn validate_devices_for_launch(
+    configured: &[QemuVhostUserDeviceConfig],
+    assignments: &[DeviceAssignment],
+) -> Result<(), QemuConfigError> {
+    validate_device_assignments(assignments).map_err(QemuConfigError::InvalidDeviceAssignments)?;
+    // Assignment identities are unique, so equal lengths make this one-to-one.
+    let all_configured = assignments.iter().all(|assignment| {
+        configured.iter().any(|device| {
+            device.device_id == assignment.device_id && device.id == assignment.guest_device_id
+        })
+    });
+    if configured.len() != assignments.len() || !all_configured {
+        return Err(QemuConfigError::DeviceAssignmentMismatch);
+    }
+    let mut sockets = std::collections::BTreeSet::new();
+    for device in configured {
+        let is_vhost_user_pci = device
+            .model
+            .strip_prefix("vhost-user-")
+            .and_then(|rest| rest.strip_suffix("-pci"))
+            .is_some_and(|kind| validate_name(kind).is_ok());
+        if !is_vhost_user_pci {
+            return Err(QemuConfigError::InvalidVhostUserModel(device.model.clone()));
+        }
+        let requires_queue_config = device.model == "vhost-user-test-device-pci";
+        let has_queue_config = device.virtio_device_id.is_some()
+            || device.queue_count.is_some()
+            || device.queue_size.is_some();
+        let valid_queue_config = matches!(
+            (
+                device.virtio_device_id,
+                device.queue_count,
+                device.queue_size
+            ),
+            (Some(virtio_id), Some(queue_count), Some(queue_size))
+                if virtio_id != 0 && queue_count != 0 && queue_size != 0
+        );
+        if (requires_queue_config && !valid_queue_config)
+            || (has_queue_config && !valid_queue_config)
+        {
+            return Err(QemuConfigError::InvalidVhostUserQueueConfig(
+                device.id.clone(),
+            ));
+        }
+        // One backend connection serves one device.
+        if !sockets.insert(vhost_user_socket(device)?) {
+            return Err(QemuConfigError::DuplicateVhostUserSocket(device.id.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn vhost_user_socket(device: &QemuVhostUserDeviceConfig) -> Result<&str, QemuConfigError> {
+    device
+        .socket
+        .to_str()
+        .filter(|path| path.starts_with('/') && !path.chars().any(char::is_control))
+        .ok_or_else(|| QemuConfigError::InvalidVhostUserSocket(device.id.clone()))
+}
+
 fn validate_device_id(id: &str) -> Result<(), QemuConfigError> {
     validate_name(id).map_err(|_| QemuConfigError::InvalidDeviceId(id.to_owned()))
 }
@@ -338,4 +514,5 @@ fn validate_name(value: &str) -> Result<(), ()> {
 }
 
 mod backend;
+mod qmp;
 pub use backend::{QemuBackend, QemuBackendError};
