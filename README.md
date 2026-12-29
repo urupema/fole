@@ -1,36 +1,129 @@
 # Fole
 
-Fole is an open-source, general-purpose hypervisor stack for Linux. It will use
-KVM and QEMU to manage the VM lifecycle, isolate guest resources, and coordinate
-device allocation and release. The core will support ordinary Linux guests and
-can be used independently by other projects.
+Fole is an open-source Rust library for virtual machine management. It
+provides backend-neutral VM lifecycle and resource contracts, with a QEMU
+adapter for Unix systems. The library is designed for independent use across
+different projects. KVM acceleration requires a Linux host, while QEMU TCG can
+run without KVM. The `capabilities` module defines ordinary and confidential
+isolation requirements. Its validation is only as trustworthy as the capability
+report supplied by an adapter and does not validate attestation. On Linux,
+`LinuxHostProbe` records KVM and kernel-module settings, TPM versions, and PCI
+IOMMU group membership reported by sysfs. It marks TPM backing unverified, so
+these observations cannot satisfy the confidential profile or authorize device
+assignment on their own. The current QEMU backend accepts
+only the `Standard` profile.
 
-## Fole in Forja
+## Scope
 
-Forja Shared will run Fole on Urupema OS to manage the owner's desktop VM and
-the Talos worker. Urupema OS owns the host image, boot chain, and installation.
-The initial Forja backend is urupema-virt2 with Leandro for GPU sharing. Fole
-will expose VM and device operations. Forja will supply admission rules, owner
-GPU priority, and workload checkpoint policy. Shared deployments will require
-separate validation of hardware, firmware, GPU isolation, and attestation.
+Fole owns VM configuration, lifecycle state, resource reservations, and
+coordination through the `VmBackend` interface. Backend adapters own
+communication with hypervisors. Project-specific admission, workload policy,
+network topology, and user interfaces belong to their consumers. The QEMU
+adapter accepts user-mode networking or a tap interface already prepared by
+the consumer. It does not create bridges or change host network configuration.
 
-## Development status
+The library validates VM resource requests, tracks CPU and memory reservations
+against caller-supplied capacity, and coordinates VM start and stop through a
+replaceable backend interface. Consumers can install a `VmAdmissionPolicy` to
+check every start request before it persists intent, reserves resources, or
+contacts the backend. This hook is a preflight decision only. It does not
+monitor authorization expiry. A consumer-provided `RuntimeAuthorizationController`
+returns `Valid`, `Expired`, or `Revoked` decisions when the manager checks it.
+Expiry triggers immediate shutdown, and revocation invalidates consumer-owned
+credentials before immediate shutdown. `LeaseAuthorizationController` keeps
+an authenticated consumer-installed lease valid during an outage only until a
+monotonic deadline. Missing leases expire by default, and a process restart
+requires a fresh lease. Consumers must schedule `reconcile_all_authorization` or
+`reconcile_authorization` to enforce deadlines and authenticate lease grants
+before installing them. Unknown controller state triggers an immediate stop
+attempt, and batch reconciliation continues checking other VMs after failures.
+The QEMU adapter owns child processes, creates a private per-VM QMP socket,
+checks the QMP handshake, and starts headless guests. Normal stop first sends
+ACPI powerdown, waits for the configured grace period, then escalates to QMP
+quit. Immediate stop sends QMP `quit` without that grace period and kills an
+owned child if it remains alive after one second. A detached QEMU process that
+ignores QMP cannot be force-killed by this library. The manager can reconcile
+backend process exits, release reservations, and mark unexpected exits as
+failed. QEMU launch configuration supports multiple block devices and network
+interfaces, with TCG or KVM acceleration.
 
-This initial commit prepares the first VM configuration contract. A VM request
-needs at least one vCPU and a positive memory allocation in MiB. The Rust
-library currently contains a stub. VM launch and GPU integration are planned.
+## Persistence and recovery
 
-Run the build check and contract tests from the repository root.
+`ManagerStore` is the persistence boundary. The included `FileManagerStore`
+writes a versioned state file with atomic replacement and mode `0600` on Unix.
+It stores VM identities, resource requests, isolation profiles, and lifecycle
+intents. Backend launch configuration and host capacity remain with the consuming
+application.
+At startup, the manager reconciles persisted active states against the backend
+before reserving resources. A QEMU backend can reconnect through its per-VM QMP
+socket after the manager process restarts. Dropping the backend detaches from
+QEMU. Call `stop` when a VM should be terminated. The file store uses atomic
+replacement but does not lock across processes, so each state path and QEMU
+runtime directory should have a single active manager.
+
+The store contains lifecycle metadata, not guest disks or secrets. A consumer
+must configure backend-specific launch data before passing the backend to
+`HypervisorManager::with_store`. Storage attachments use consumer-owned volume
+IDs and guest device IDs. Configure attachments while a VM is stopped. At
+launch, adapters verify that their configured devices match the manager's
+attachment metadata. The QEMU adapter enforces the declared read-only mode and
+uses the boot role to select the guest boot device. Fole does not create or
+manage volume contents, snapshots, encryption keys, or host storage policy.
+Network attachments similarly record consumer-owned network IDs and stable
+guest interface IDs. The same network may be attached to more than one guest
+interface. The QEMU adapter verifies that the configured interface and network
+IDs match before launch. These identities do not establish gateway routing,
+firewall rules, isolation, or host-side interface ownership. Those policies
+remain explicit adapter and consumer responsibilities.
+
+The `device` module provides a consumer-supplied device inventory and an
+exclusive assignment ledger with explicit health states. It validates a whole
+assignment before changing ownership, and retains assignments when health
+changes so consumers can coordinate safe release. It does not discover devices
+or configure passthrough. Provider-created partitions can be listed as separate
+resources, but the ledger does not implement simultaneous sharing or establish
+confidential GPU processing.
+
+The manager persists device assignment metadata and asks the backend to
+validate it before start and during recovery. QEMU currently rejects
+non-empty device assignments. Hardware discovery, IOMMU configuration, device
+reset, mediated sharing, and scheduling require provider-specific
+implementations and evidence.
+
+## Basic use
+
+See [`examples/qemu_manager.rs`](examples/qemu_manager.rs) for a compiling
+example that restores durable state, registers on first use, and starts a
+stopped VM.
+
+See [the architecture and implementation plan](docs/architecture.md) for
+security boundaries, planned phases, and acceptance evidence.
+
+## Development
+
+Run the checks from the repository root.
 
 ```sh
-cargo check --locked --offline --all-targets
-cargo test --locked --offline --test vm_contract
+cargo fmt --check
+cargo test --locked
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo doc --locked --no-deps
 ```
 
-The three contract tests intentionally fail until resource validation is
-implemented. They need no KVM device, QEMU binary, or Cargo dependencies.
-See [TOMI-TASK.md](TOMI-TASK.md) for the development handoff.
+Most contract tests need no hypervisor or host privileges. Real QEMU lifecycle
+tests run when `FOLE_QEMU_BINARY` points to a system emulator executable. The
+test suite uses no external Rust crates.
+KVM integration runs when `/dev/kvm` is accessible.
+
+```sh
+FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked
+```
 
 ## License
 
-Fole's own code is licensed under BSD-3-Clause. See [LICENSE](LICENSE).
+Fole is licensed under BSD-3-Clause. See [LICENSE](LICENSE).
+
+On Linux, run `cargo run --example linux_host_probe` to inspect the kernel and
+sysfs observations used by the diagnostic capability probe. Its output is not
+attestation and does not authorize confidential launch or device assignment.

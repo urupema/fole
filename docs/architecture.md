@@ -1,0 +1,283 @@
+# Architecture and implementation plan
+
+## Purpose
+
+Fole is a reusable hypervisor-management project. Its core owns VM definitions,
+resource accounting, lifecycle coordination, and backend-neutral contracts.
+Platform integration, deployment, security policy, and workload scheduling are
+implemented through explicit adapters so downstream projects can compose Fole
+without inheriting one product's names or operating assumptions.
+
+The current crate is a library. It does not install an operating system, alter
+the host boot chain, create network bridges, assign PCI devices, or claim to
+provide confidential computing.
+
+## Architecture boundaries
+
+- **Core contracts** define resource requests, VM lifecycle, admission checks,
+  reservations, persistence, and backend operations. They contain no host-side
+  policy or product identity.
+- **Backend adapters** implement VM creation, control, and observation. The
+  initial adapter launches QEMU through QMP on Unix systems. Adapter-specific
+  launch configuration is kept outside persisted manager state.
+- **Consumer policy** supplies admission, placement, workload, networking, and
+  authorization decisions. Admission runs before every start request, but it
+  does not monitor a running VM or enforce expiry and revocation.
+- **Host integration** is a separate boundary for boot entries, host inventory,
+  storage discovery, network setup, and service management. The core library
+  must not rewrite a consumer's boot configuration or networking by surprise.
+- **Security evidence** is attached to concrete backend and platform
+  capabilities. A requested security profile must fail closed when its required
+  capabilities or evidence are missing.
+
+The dependency direction is consumer → manager/core contracts → backend
+interface → concrete adapter. Platform deployment tools may compose these
+layers but must not be required by the core library.
+
+## Security model and limits
+
+A TPM can protect key use through measured state and sealing. A physical TPM,
+by itself, does not encrypt a VM's active RAM and does not prevent a privileged
+host or hypervisor from reading guest memory. Software encryption performed by
+the guest cannot conceal plaintext from a host that can inspect or control that
+guest's memory.
+
+Therefore, a VM without a hardware-backed memory-protection mechanism may
+receive ordinary VM isolation, but must not be represented as confidential
+against a privileged host. Confidential profiles require supported hardware
+memory encryption such as AMD SEV-SNP or Intel TDX, a hardware-backed TPM 2.0,
+a validated host/backend configuration, and an attestation path that binds the
+launched VM to the expected measurement. A virtual TPM is host-controlled and
+does not satisfy the hardware TPM requirement. TPM 2.0 may add measured-boot
+and key-sealing functions. It does not replace the memory-protection mechanism.
+
+GPU isolation is an independent capability. PCI passthrough, host/guest GPU
+sharing, GPU memory protection, and confidential GPU execution have different
+security properties. A backend must report which one it provides. Fole must
+not send sensitive workloads to a GPU path whose isolation evidence is absent
+or insufficient for the requested profile.
+
+Remote authorization needs two distinct controls. Admission decides whether a
+new VM may start. Runtime reconciliation enforces lease expiry, explicit
+revocation, and credential invalidation for running VMs. The included local
+controller tracks monotonic in-process deadlines, while consumers authenticate
+grants, provide durable or remote lease sources when needed, and schedule
+reconciliation. Loss of connectivity may preserve operation only until the
+currently valid lease expires. Revocation must take effect immediately.
+
+## Backend implementation references
+
+QEMU documents separate SEV-SNP and TDX launch flows. The TDX documentation
+requires an initialized TDX module and KVM support, and currently describes
+remote TDX quote/attestation support in QEMU/KVM as future work. Therefore a
+successful TDX guest launch alone is not sufficient evidence for Fole's
+confidential profile. The QEMU TPM passthrough backend uses a host hardware TPM
+for one guest, should not share that TPM with host applications, and disables
+migration. Backend work must account for those constraints and verify the
+specific QEMU/KVM release in use.
+
+- [QEMU AMD SEV and SEV-SNP documentation](https://www.qemu.org/docs/master/system/i386/amd-memory-encryption.html)
+- [QEMU Intel TDX documentation](https://www.qemu.org/docs/master/system/i386/tdx.html)
+- [QEMU TPM device documentation](https://www.qemu.org/docs/master/specs/tpm.html)
+- [Linux KVM AMD memory-encryption ABI](https://www.kernel.org/doc/html/latest/virt/kvm/x86/amd-memory-encryption.html)
+- [Linux KVM Intel TDX ABI](https://www.kernel.org/doc/html/latest/virt/kvm/x86/intel-tdx.html)
+- [Linux TPM sysfs ABI](https://github.com/torvalds/linux/blob/master/Documentation/ABI/stable/sysfs-class-tpm)
+- [Linux IOMMU group sysfs ABI](https://github.com/torvalds/linux/blob/master/Documentation/ABI/testing/sysfs-kernel-iommu_groups)
+
+## Implementation phases
+
+### Phase 1 — reusable VM contracts — implemented
+
+Provide resource validation, explicit lifecycle transitions, a backend
+interface, CPU and memory reservations, and consumer-defined start admission.
+Reject an admission request before persistence, reservation, or backend effects.
+
+Acceptance evidence includes deterministic contract tests for successful and
+rejected starts, lifecycle transitions, and reservation limits.
+
+### Phase 2 — backend lifecycle and recovery — implemented
+
+Add the QEMU adapter, QMP process ownership, graceful shutdown, liveness
+reconciliation, and manager recovery after restart. Keep launch details in the
+consumer and expose the backend through a replaceable interface.
+
+Acceptance evidence includes real QEMU TCG and KVM lifecycle tests, independent
+QMP endpoints for concurrent VMs, and restart reattachment tests.
+
+### Phase 3 — capabilities and security profiles — in progress
+
+The typed isolation-profile contract is implemented and persisted with each
+VM registration. The manager asks the backend to validate the profile before
+admission, reservation, persistence of start intent, or launch. A backend that
+does not implement confidential support rejects that profile. During recovery,
+an active VM whose profile is no longer supported is stopped before it can be
+reported as managed. Standard VMs make no memory-confidentiality claim.
+Confidential requirements currently require SEV-SNP or TDX plus TPM 2.0, with
+tests for missing memory encryption, missing TPM, TPM 1.2, and each accepted
+memory-encryption technology. The QEMU backend currently supports only the
+Standard profile.
+
+`LinuxHostProbe` now records `/dev/kvm` metadata, AMD SEV and SEV-SNP kernel
+settings, Intel TDX kernel settings, TPM major versions, and PCI devices grouped
+by `/sys/kernel/iommu_groups`. Its report marks TPM backing unverified and
+cannot authorize the confidential profile. IOMMU group enumeration describes
+kernel-reported membership only. It does not bind devices, verify DMA isolation,
+prove that a specific QEMU binary can launch protected guests, query KVM
+capability ioctls, or validate attestation. Still needed
+are trusted host/backend capability discovery for architecture and accelerators,
+plus validation that IOMMU topology and device state are safe for a specific
+assignment. Attestation evidence is also required. Never infer a capability
+from a model name or a requested configuration alone.
+
+Acceptance evidence for the completed phase includes table-driven
+capability-matrix tests and backend integration tests showing that unsupported
+profiles fail before launch.
+
+### Phase 4 — authorization leases and revocation — in progress
+
+The manager accepts runtime `Valid`, `Expired`, and `Revoked` decisions from a
+consumer-provided `RuntimeAuthorizationController`. The included
+`LeaseAuthorizationController` keeps a locally installed, consumer-authenticated
+lease valid during an outage only until its monotonic deadline. Missing leases
+are expired by default. Lease records are in-memory only, so a process restart
+requires a fresh authenticated grant. Renewal replaces the local deadline.
+Explicit revocation remains in force until a new grant is installed. Consumers
+must authenticate grants before calling `grant_for` and schedule
+`reconcile_all_authorization` often enough to enforce their required expiry
+bounds. Batch reconciliation checks every registered VM and returns failures
+by VM identity without stopping at the first failure.
+
+Expiry uses immediate backend shutdown. Revocation asks the consumer to
+invalidate credentials first, then attempts immediate shutdown even if
+invalidation fails. A controller error also triggers an immediate stop attempt
+because no trusted authorization state is available. Unconfirmed shutdown
+keeps the VM in `Stopping` and retains resource reservations for retry. The QEMU
+backend sends QMP `quit` without the normal guest grace period and kills an
+owned child if it remains alive after one second. A detached process that
+ignores QMP cannot be force-killed by the current adapter.
+
+Still needed are a first-party polling scheduler, a durable lease source and
+stale-response policy, and a durable credential invalidation integration.
+Fole does not run a background monitor. A consumer must continue scheduling
+batch reconciliation during connectivity loss so an expired lease is enforced.
+The local host OS remains outside this library and can provide its own boot
+fallback.
+
+Acceptance evidence includes tests for valid lease continuity, expiry at the
+monotonic deadline, missing, renewed, zero-duration, and unrepresentable leases, immediate revocation,
+credential invalidation ordering, controller failure, backend stop failure, and
+loss of connectivity until expiry.
+
+### Phase 5 — host boot and operating-system preservation — planned
+
+Keep boot-chain and installation operations in a platform integration
+component, not the generic VM manager. Support a boot menu that preserves a
+native host-OS entry and an independently selectable managed-host entry. If the
+managed path cannot establish required trust, the native entry remains
+available and managed guests remain blocked. Support installations where host
+and guest storage use either one physical disk or separate disks.
+
+Acceptance evidence includes boot-configuration round trips, recovery from
+interrupted updates, and tests proving that the native entry is retained.
+Destructive disk actions require explicit target validation and a recovery plan.
+
+### Phase 6 — storage lifecycle — in progress
+
+The manager now accepts consumer-owned stable volume IDs and guest device IDs,
+distinguishes boot and data roles, and records read-only or read/write access.
+Attachment sets are validated for unique identities and at most one boot volume.
+They can be changed only while a VM is stopped. The manager persists attachment
+metadata, rolls back in-memory changes after store failures, validates backend
+support before resource reservation, and checks stored metadata during recovery.
+The file store writes format v5. It migrates v1/v2 records with no attachments,
+v3 records with no network attachments, and v4 records with no device
+assignments.
+The QEMU adapter requires a matching launch disk for each attachment, checks
+access-mode parity, and maps the boot role to QEMU boot order.
+
+Volume creation, deletion, snapshots, encryption, content inspection, and
+hotplug remain consumer or adapter responsibilities. Persisted attachment IDs
+are metadata and do not contain guest disk contents or credentials.
+
+Acceptance evidence includes attach/detach ordering, persisted restart recovery,
+read-only argument enforcement, unsupported-backend rejection before launch,
+and failure-injection tests for persistence errors. Remaining work includes
+runtime volume ownership and locking contracts, snapshot operations, and
+backend-specific hotplug where supported.
+
+### Phase 7 — network and gateway policy — in progress
+
+The manager now stores consumer-owned network IDs and guest interface IDs,
+allows multiple interfaces on one network, and permits changes only while the
+VM is stopped. Backends validate attachments before launch and during recovery.
+The QEMU adapter matches each configured interface and network ID to the
+persisted attachment. User-mode networking and pre-existing tap interfaces
+remain backend options. They do not imply gateway enforcement or isolation.
+
+Bridge and interface setup remain host-adapter responsibilities. The core does
+not yet model route policy, gateway-only egress, firewall enforcement, or
+ingress policy. Consumers must not treat attachment identity as a security
+boundary.
+
+Acceptance evidence for this slice includes duplicate-interface rejection,
+stopped-only mutation, persistence and restart migration, backend rejection
+before launch, and QEMU ID matching. Completion still requires contracts for
+route and gateway policy plus host-level tests that verify allowed and denied
+routes.
+
+### Phase 8 — device assignment and GPU scheduling — in progress
+
+The device domain now accepts consumer-owned inventory identities and health
+observations. Its ledger atomically assigns ready devices exclusively to VMs, rejects
+duplicate host and guest IDs, and releases all assignments for a VM together.
+Health changes do not silently discard ownership. Assignment is a local
+contract and does not configure IOMMU groups, drivers, reset behavior, or a
+hypervisor device backend. The manager persists device assignment metadata and
+requires the backend to validate it before start and during recovery. QEMU
+currently rejects non-empty device assignments.
+
+Provider-created partitions may be represented by distinct inventory IDs when
+the provider exposes those resources. The ledger does not implement mediated
+sharing, simultaneous host use, GPU scheduling, preemption, or confidential GPU
+support. No device is inferred safe to share from its model or health status.
+
+Acceptance evidence for this slice includes inventory validation, atomic
+assignment, exclusivity, readiness, release, and ownership retention after a
+health change. Remaining work includes backend lifecycle integration, reset and
+recovery, provider capability contracts, scheduling, and a configurable
+checkpoint deadline with timeout tests. Hardware-specific claims require
+integration reports for each supported path.
+
+### Phase 9 — confidential execution and attestation — planned
+
+Implement confidential launch only through a backend with validated SEV-SNP or
+TDX and hardware-backed TPM 2.0 support. Bind attestation to the VM measurement, firmware, kernel, and
+security-relevant launch configuration. Use TPM 2.0 for measured boot and
+sealed secrets where appropriate. Reject plaintext-secret workloads when
+attestation fails, is stale, or does not match the expected policy.
+
+Acceptance evidence includes negative tests for tampered measurements,
+unsupported hardware, stale attestations, and altered launch configuration,
+plus review against vendor documentation and hardware test reports.
+
+### Phase 10 — packaging, compatibility, and release — planned
+
+Publish reproducible build inputs, signed release artifacts, upgrade and
+rollback procedures, supported-platform matrices, and an SBOM. Keep signing
+keys outside source control and make signature verification part of install or
+upgrade. Document compatibility and security limitations for each backend and
+hardware profile.
+
+Acceptance evidence includes reproducible-build comparison, signature
+verification tests, upgrade/rollback tests, and a release checklist with
+hardware and software support evidence.
+
+## Current implementation status
+
+The implemented foundation includes phases 1 and 2, admission plus local
+monotonic lease tracking and batch reconciliation from phase 4, and the initial
+capability-validation contract from phase 3. It has no background polling,
+durable lease provider, boot integration, KVM capability ioctl verification,
+capability attestation, gateway enforcement, device assignment, GPU sharing,
+or confidential-memory launch implementation. Those boundaries remain explicit
+until their contracts and hardware evidence are implemented.
