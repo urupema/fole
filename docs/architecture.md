@@ -290,7 +290,11 @@ vhost-user PCI devices and their runtime removal.
   inventory and guest IDs. Models are limited to `vhost-user-*-pci` names, and
   sockets to distinct absolute paths. Optional VirtIO ID and queue geometry must
   be provided together with nonzero values. The QEMU test-device model requires
-  those options and is used by the fork integration test.
+  those options and is used by the fork integration test. The machine must be
+  `q35`, `pc-q35-*`, `virt`, `virt-*`, or `sbsa-ref`. The check uses the machine
+  name only and does not verify that the emulator's architecture provides the
+  machine or its `pcie.0` root bus. QEMU performs that validation at launch.
+  Launches without vhost-user devices keep accepting other machines.
 - The VM gets shared `memfd` memory, because the backend process maps guest
   memory. **That process can read and write all guest RAM** and must be trusted by
   the guest's owner. Each device gets its own PCI Express root port, because the
@@ -320,7 +324,11 @@ QMP protocol with a scripted peer. With real QEMU it confirms removal of a
 timeout with a halted guest, and start plus refused unplug for
 `vhost-user-gpu-pci`. The custom QEMU fork test also confirms removal of its
 `vhost-user-test-device-pci` model with explicit VirtIO ID and queue settings.
-No physical GPU or full guest operating system was tested.
+Those tests use `q35`. For aarch64, the suite checks generated arguments for
+`virt`, versioned `virt`, and `sbsa-ref`. Manual QEMU 11.1.4 runs started `virt`,
+`virt-9.2`, and `sbsa-ref` with a `vhost-user-blk-pci` device behind a root port
+on `pcie.0`; aarch64 unplug was not tested. No physical GPU or full guest
+operating system was tested.
 
 Acceptance evidence for the assignment and ledger slice includes inventory validation, atomic
 assignment, exclusivity, readiness, release, and ownership retention after a

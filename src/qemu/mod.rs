@@ -94,7 +94,8 @@ pub struct QemuVhostUserDeviceConfig {
 pub struct QemuLaunchConfig {
     /// Path to the QEMU system emulator executable.
     pub executable: PathBuf,
-    /// QEMU machine type, such as `q35`.
+    /// QEMU machine type, such as `q35`. Vhost-user devices accept Q35, `virt`,
+    /// and `sbsa-ref` machine names.
     pub machine: String,
     /// QEMU CPU model.
     pub cpu: String,
@@ -144,6 +145,8 @@ pub enum QemuConfigError {
     DeviceAssignmentMismatch,
     /// Device model is not a plain `vhost-user-*-pci` name.
     InvalidVhostUserModel(String),
+    /// Machine type is outside the currently supported vhost-user PCI families.
+    UnsupportedVhostUserMachine(String),
     /// Backend socket of this guest device is not an absolute, printable UTF-8 path.
     InvalidVhostUserSocket(String),
     /// Backend socket of this guest device already serves another device.
@@ -199,7 +202,7 @@ pub fn build_arguments_for_devices(
     vhost_user_devices: &[QemuVhostUserDeviceConfig],
     devices: &[DeviceAssignment],
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    validate_devices_for_launch(vhost_user_devices, devices)?;
+    validate_devices_for_launch(launch, vhost_user_devices, devices)?;
     build_arguments_inner(
         launch,
         resources,
@@ -438,6 +441,7 @@ fn validate_network_for_launch(
 }
 
 fn validate_devices_for_launch(
+    launch: &QemuLaunchConfig,
     configured: &[QemuVhostUserDeviceConfig],
     assignments: &[DeviceAssignment],
 ) -> Result<(), QemuConfigError> {
@@ -486,7 +490,25 @@ fn validate_devices_for_launch(
             return Err(QemuConfigError::DuplicateVhostUserSocket(device.id.clone()));
         }
     }
+    // Device root ports attach to `pcie.0` on supported machine families.
+    if !configured.is_empty() {
+        validate_name(&launch.machine).map_err(|_| QemuConfigError::InvalidMachine)?;
+        if !supports_vhost_user_devices(&launch.machine) {
+            return Err(QemuConfigError::UnsupportedVhostUserMachine(
+                launch.machine.clone(),
+            ));
+        }
+    }
     Ok(())
+}
+
+fn supports_vhost_user_devices(machine: &str) -> bool {
+    matches!(machine, "q35" | "virt" | "sbsa-ref")
+        || ["pc-q35-", "virt-"].iter().any(|prefix| {
+            machine
+                .strip_prefix(prefix)
+                .is_some_and(|version| !version.is_empty())
+        })
 }
 
 fn vhost_user_socket(device: &QemuVhostUserDeviceConfig) -> Result<&str, QemuConfigError> {

@@ -214,8 +214,11 @@ The next slice added a QEMU step toward the provider adapter.
 
 Contract: a VM may be configured with vhost-user PCI devices, each matching one
 persisted `DeviceAssignment` on inventory ID and guest ID. Any other non-empty
-assignment is still rejected. `request_device_unplug` succeeds only after QEMU
-accepts `device_del` and emits `DEVICE_DELETED` for exactly that guest device ID.
+assignment is still rejected. The argument builder accepts Q35, ARM `virt`, and
+`sbsa-ref` machine names because its root ports attach to `pcie.0`. QEMU still
+validates whether the selected executable supplies that machine and bus.
+`request_device_unplug` succeeds only after QEMU accepts `device_del` and emits
+`DEVICE_DELETED` for exactly that guest device ID.
 
 Files: `src/qemu/mod.rs` (configuration, validation, arguments),
 `src/qemu/backend.rs` (registration, unplug operation), new `src/qemu/qmp.rs`
@@ -231,23 +234,28 @@ compile because the API did not exist. With logic-free stubs, 21 of 22 contract
 tests and the command-encoding unit test failed. The remaining test checks that
 existing arguments are unchanged.
 
-GREEN: the same tests passed after implementation. The GPU model test was added
-afterwards to record observed QEMU behavior, so it has no RED.
-`FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked --offline`
-passed 185 tests, up from 161. Also passed `cargo fmt --check`,
+GREEN: the same tests passed after implementation. Later machine-compatibility
+tests first failed for ARM `virt`, versioned `virt`, and `sbsa-ref`, then passed
+after widening the accepted machine names. The GPU model test was added
+afterwards to record observed QEMU behavior, so it has no RED. The full suite
+with system QEMU and the fork integration binary passed 195 tests, up from 161.
+Also passed `cargo fmt --check`,
 `cargo check --locked --offline --all-targets`,
 `cargo clippy --locked --offline --all-targets -- -D warnings`,
 `cargo doc --locked --offline --no-deps`,
-`cargo package --locked --offline --allow-dirty`, `git diff --check`, and a local
-AICP syntax checker that is not part of this repository.
+`cargo package --locked --offline --allow-dirty`, `git diff --check`, and the
+current AICP checker.
 
 Real QEMU 11.1.4 evidence: a `vhost-user-blk-pci` device served by
 `qemu-storage-daemon` was removed after a small guest acknowledged ejection, and
 the request timed out with a halted guest. `vhost-user-gpu-pci` started with
 QEMU's `vhost-user-gpu` backend, but QEMU refused its unplug with "does not
 support hotplugging". Freeing that model still requires stopping the VM.
+QEMU 11.1.4 also started the `virt`, `virt-9.2`, and `sbsa-ref` machines with a
+vhost-user block device behind a root port on `pcie.0`. ARM unplug was not tested.
 
-Limit: removal does not show a guest checkpoint, backend process shutdown, GPU
+Limit: the machine gate uses names and does not verify the executable
+architecture or `pcie.0` bus. Removal does not show a guest checkpoint, backend process shutdown, GPU
 memory clearing or reset, safe host GPU reuse, or confidentiality. It does not
 change the ledger or persisted assignments. The backend process can access all
 guest RAM. No physical GPU or full guest operating system was tested. Removal

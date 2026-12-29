@@ -104,11 +104,16 @@ evidence.
 `QemuBackend::configure_vm_with_vhost_user_devices` adds paravirtual vhost-user
 PCI devices to a QEMU VM. Each `QemuVhostUserDeviceConfig` must match one
 persisted assignment on both its inventory and guest device IDs. This needs a
-Linux host, a PCI Express machine such as `q35`, and a vhost-user backend
-process that the consumer starts and supervises. It is not physical PCI
+Linux host, a supported machine type, and a vhost-user backend process that the
+consumer starts and supervises. The machine-name check accepts `q35` and
+`pc-q35-*`, `virt` and `virt-*`, and `sbsa-ref`. Other machine names are rejected
+with `QemuConfigError::UnsupportedVhostUserMachine`. QEMU still determines
+whether the selected executable and machine expose the required PCIe bus.
+Confirmed unplug has been tested only on `q35`. It is not physical PCI
 passthrough. Models that need a VirtIO ID and queue geometry can set
-`virtio_device_id`, `queue_count`, and `queue_size` together. Those values must
-be nonzero. QEMU's `vhost-user-test-device-pci` model requires all three.
+`virtio_device_id`, `queue_count`, and
+`queue_size` together. Those values must be nonzero. QEMU's
+`vhost-user-test-device-pci` model requires all three.
 
 `QemuBackend::request_device_unplug` asks QEMU to remove such a device and
 succeeds only after the `DEVICE_DELETED` event for that exact guest device ID.

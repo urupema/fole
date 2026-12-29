@@ -95,8 +95,9 @@ impl QemuBackend {
     ///
     /// Each device must match one persisted [`DeviceAssignment`] on both its
     /// inventory and guest identities, or validation and start fail. Devices
-    /// require a Linux host and a PCI Express machine such as `q35`. Their
-    /// backend processes must already be listening when the VM starts.
+    /// require a Linux host and a `q35`, `pc-q35-*`, `virt`, or `virt-*`
+    /// machine; other machines also fail validation and start. Their backend
+    /// processes must already be listening when the VM starts.
     pub fn configure_vm_with_vhost_user_devices(
         &mut self,
         vm_id: u64,
@@ -312,7 +313,11 @@ impl crate::manager::VmBackend for QemuBackend {
     fn validate_devices(&self, vm_id: u64, devices: &[DeviceAssignment]) -> Result<(), String> {
         let configured = self.vhost_user_devices_for(vm_id);
         if !configured.is_empty() {
-            return validate_devices_for_launch(configured, devices)
+            let launch = self
+                .configurations
+                .get(&vm_id)
+                .ok_or_else(|| QemuBackendError::UnknownVm { vm_id }.to_string())?;
+            return validate_devices_for_launch(launch, configured, devices)
                 .map_err(|error| error.to_string());
         }
         if devices.is_empty() {

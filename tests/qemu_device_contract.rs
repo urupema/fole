@@ -168,6 +168,129 @@ fn launch_without_vhost_user_devices_keeps_the_existing_arguments() {
 }
 
 #[test]
+fn vhost_user_devices_reject_unsupported_machines() {
+    for machine in [
+        "pc",
+        "pc-i440fx-9.2",
+        "microvm",
+        "none",
+        "Q35",
+        "q35-9.2",
+        "pc-q35",
+        "pc-q35-",
+        "x-pc-q35-9.2",
+        "Virt",
+        "virt-",
+        "virt9.2",
+        "x-virt-9.2",
+        "amd-versal-virt",
+    ] {
+        let mut launch = launch();
+        launch.machine = machine.into();
+        assert_eq!(
+            build(
+                &launch,
+                &[device("inventory-a", "render0")],
+                &[assignment("inventory-a", "render0")],
+            ),
+            Err(QemuConfigError::UnsupportedVhostUserMachine(machine.into()))
+        );
+    }
+}
+
+#[test]
+fn backend_validation_rejects_vhost_user_devices_on_unsupported_machines() {
+    let mut launch = launch();
+    launch.machine = "pc".into();
+    let mut backend = QemuBackend::new(PathBuf::from("/tmp/fole-unused-runtime"));
+    backend
+        .configure_vm_with_vhost_user_devices(VM, launch, vec![device("inventory-a", "render0")])
+        .unwrap();
+    assert_eq!(
+        backend.validate_devices(VM, &[assignment("inventory-a", "render0")]),
+        Err("UnsupportedVhostUserMachine(\"pc\")".into())
+    );
+}
+
+#[test]
+fn vhost_user_devices_accept_versioned_q35_machines() {
+    let mut launch = launch();
+    launch.machine = "pc-q35-9.2".into();
+    let arguments = build(
+        &launch,
+        &[device("inventory-a", "render0")],
+        &[assignment("inventory-a", "render0")],
+    )
+    .unwrap();
+    assert!(has_pair(
+        &arguments,
+        "-machine",
+        "pc-q35-9.2,memory-backend=fole-shared-memory"
+    ));
+}
+
+#[test]
+fn vhost_user_devices_accept_the_virt_machine() {
+    let mut launch = launch();
+    launch.machine = "virt".into();
+    let arguments = build(
+        &launch,
+        &[device("inventory-a", "render0")],
+        &[assignment("inventory-a", "render0")],
+    )
+    .unwrap();
+    assert!(has_pair(
+        &arguments,
+        "-machine",
+        "virt,memory-backend=fole-shared-memory"
+    ));
+}
+
+#[test]
+fn vhost_user_devices_accept_versioned_virt_machines() {
+    let mut launch = launch();
+    launch.machine = "virt-9.2".into();
+    let arguments = build(
+        &launch,
+        &[device("inventory-a", "render0")],
+        &[assignment("inventory-a", "render0")],
+    )
+    .unwrap();
+    assert!(has_pair(
+        &arguments,
+        "-machine",
+        "virt-9.2,memory-backend=fole-shared-memory"
+    ));
+}
+
+#[test]
+fn vhost_user_devices_accept_sbsa_reference_machine() {
+    let mut launch = launch();
+    launch.machine = "sbsa-ref".into();
+    let arguments = build(
+        &launch,
+        &[device("inventory-a", "render0")],
+        &[assignment("inventory-a", "render0")],
+    )
+    .unwrap();
+    assert!(has_pair(
+        &arguments,
+        "-machine",
+        "sbsa-ref,memory-backend=fole-shared-memory"
+    ));
+}
+
+#[test]
+fn launch_without_vhost_user_devices_accepts_other_machines() {
+    for machine in ["pc", "microvm", "sbsa-ref"] {
+        let mut launch = launch();
+        launch.machine = machine.into();
+        let arguments = build(&launch, &[], &[]).unwrap();
+        assert!(has_pair(&arguments, "-machine", machine));
+    }
+}
+
+#[test]
 fn rejects_device_models_other_than_vhost_user_pci() {
     for model in [
         "",
