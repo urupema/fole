@@ -28,3 +28,12 @@ fn rejects_zero_memory() {
     };
     assert_eq!(validate_vm(&vm), Err(VmConfigError::ZeroMemory));
 }
+
+#[test]
+fn reports_zero_vcpus_before_zero_memory() {
+    let vm = VmConfig {
+        vcpus: 0,
+        memory_mib: 0,
+    };
+    assert_eq!(validate_vm(&vm), Err(VmConfigError::ZeroVcpus));
+}

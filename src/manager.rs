@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+use std::collections::BTreeMap;
+
+use crate::{
+    authorization::{AuthorizationDecision, CredentialInvalidator, RuntimeAuthorizationController},
+    capabilities::IsolationProfile,
+    device::{validate_device_assignments, DeviceAssignment, DeviceAssignmentError},
+    lifecycle::{transition, LifecycleError, VmEvent, VmState},
+    network::{validate_network_attachments, NetworkAttachment, NetworkAttachmentError},
+    persistence::{ManagerSnapshot, ManagerStore, StoreError, VmSnapshot},
+    reservation::{ReservationError, ResourceLedger},
+    storage::{validate_storage_attachments, StorageAttachment, StorageAttachmentError},
+    validate_vm, VmConfig, VmConfigError,
+};
+
+/// Backend operations required to start and stop a managed VM.
+///
+/// Implementations own hypervisor-specific effects. If start returns an error,
+/// it must have removed any partially created VM before returning. If stop
+/// returns an error, the VM may still be active and its resources remain reserved.
+pub trait VmBackend {
+    /// Checks whether this backend can safely provide the requested isolation.
+    ///
+    /// Backends must override this method before accepting confidential VMs.
+    /// The default permits ordinary virtualization only.
+    fn validate_profile(&self, profile: IsolationProfile) -> Result<(), String> {
+        match profile {
+            IsolationProfile::Standard => Ok(()),
+            IsolationProfile::Confidential => {
+                Err("backend does not declare confidential VM support".into())
+            }
+        }
+    }
+    /// Validates whether this backend can bind the requested storage configuration.
+    fn validate_storage(
+        &self,
+        _vm_id: u64,
+        attachments: &[StorageAttachment],
+    ) -> Result<(), String> {
+        if attachments.is_empty() {
+            Ok(())
+        } else {
+            Err("backend does not declare storage attachment support".into())
+        }
+    }
+    /// Validates whether this backend can bind the requested network configuration.
+    fn validate_network(
+        &self,
+        _vm_id: u64,
+        attachments: &[NetworkAttachment],
+    ) -> Result<(), String> {
+        if attachments.is_empty() {
+            Ok(())
+        } else {
+            Err("backend does not declare network attachment support".into())
+        }
+    }
+    /// Validates whether this backend can provide the requested device assignments.
+    fn validate_devices(
+        &self,
+        _vm_id: u64,
+        assignments: &[DeviceAssignment],
+    ) -> Result<(), String> {
+        if assignments.is_empty() {
+            Ok(())
+        } else {
+            Err("backend does not declare device assignment support".into())
+        }
+    }
+    /// Creates and starts a VM with the requested resource configuration.
+    fn start(
+        &mut self,
+        vm_id: u64,
+        config: VmConfig,
+        profile: IsolationProfile,
+        storage: &[StorageAttachment],
+        networks: &[NetworkAttachment],
+        devices: &[DeviceAssignment],
+    ) -> Result<(), String>;
+    /// Requests shutdown and returns success only after the backend is inactive.
+    fn stop(&mut self, vm_id: u64) -> Result<(), String>;
+    /// Stops a VM without allowing the guest's normal shutdown grace period.
+    ///
+    /// Returns success only after the backend confirms the VM is inactive.
+    fn stop_immediately(&mut self, vm_id: u64) -> Result<(), String>;
+    /// Reports whether the backend still owns a live VM process.
+    fn check_running(&mut self, vm_id: u64) -> Result<bool, String>;
+}
+
+/// Consumer-defined gate evaluated before a VM start reserves resources or
+/// performs backend effects. Implementations can enforce admission, readiness,
+/// or current authorization requirements.
+pub trait VmAdmissionPolicy: Send {
+    /// Accepts or rejects one requested VM start.
+    fn admit(
+        &mut self,
+        vm_id: u64,
+        config: VmConfig,
+        profile: IsolationProfile,
+    ) -> Result<(), String>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HypervisorError {
+    /// The VM resource request is invalid.
+    InvalidConfig(VmConfigError),
+    /// A reservation cannot be made or released.
+    Reservation(ReservationError),
+    /// The requested lifecycle event is invalid in the current state.
+    Lifecycle(LifecycleError),
+    /// A VM with this identity is already registered.
+    DuplicateVm { vm_id: u64 },
+    /// No VM is registered with this identity.
+    UnknownVm { vm_id: u64 },
+    /// A consumer-defined start admission policy rejected the VM.
+    Admission(String),
+    /// The selected backend cannot provide the requested security profile.
+    SecurityProfile(String),
+    /// The backend operation failed.
+    Backend(String),
+    /// Persisted manager state could not be read or written.
+    Store(String),
+    /// Storage attachment identities or roles are invalid.
+    StorageAttachment(StorageAttachmentError),
+    /// The backend does not match the requested storage configuration.
+    StorageBackend(String),
+    /// Storage configuration can only change while a VM is stopped.
+    StorageBusy { vm_id: u64, state: VmState },
+    /// The VM does not have the requested volume attached.
+    UnknownStorageVolume { vm_id: u64, volume_id: u64 },
+    /// Network attachment identities are invalid.
+    NetworkAttachment(NetworkAttachmentError),
+    /// The backend does not match the requested network configuration.
+    NetworkBackend(String),
+    /// Network configuration can only change while a VM is stopped.
+    NetworkBusy { vm_id: u64, state: VmState },
+    /// The VM does not have the requested guest network device attached.
+    UnknownNetworkDevice { vm_id: u64, device_id: String },
+    /// Device assignment identities are invalid.
+    DeviceAssignment(DeviceAssignmentError),
+    /// The backend cannot provide the requested device assignments.
+    DeviceBackend(String),
+    /// Device configuration can only change while a VM is stopped.
+    DeviceBusy { vm_id: u64, state: VmState },
+    /// The VM does not have the requested device attached.
+    UnknownDeviceAssignment { vm_id: u64, device_id: String },
+    /// Another registered VM already has this device configured.
+    DeviceAlreadyConfigured { device_id: String, owner_vm_id: u64 },
+}
+
+/// Cleanup failures observed while enforcing an authorization decision.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthorizationEnforcementError {
+    /// Runtime authorization controller failure, if no decision could be read.
+    pub authorization_check: Option<String>,
+    /// Credential invalidation failure, if revocation cleanup failed.
+    pub credential_invalidation: Option<String>,
+    /// VM shutdown failure, if stopping the guest failed.
+    pub vm_shutdown: Option<HypervisorError>,
+}
+
+impl std::fmt::Display for AuthorizationEnforcementError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "authorization enforcement failed: {self:?}")
+    }
+}
+
+impl std::error::Error for AuthorizationEnforcementError {}
+
+/// Authorization failures collected while checking every registered VM.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthorizationBatchError {
+    /// Per-VM failures. Reconciliation continues after each failure.
+    pub failures: BTreeMap<u64, AuthorizationEnforcementError>,
+}
+
+impl std::fmt::Display for AuthorizationBatchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "authorization reconciliation failed for VMs: {:?}",
+            self.failures.keys()
+        )
+    }
+}
+
+impl std::error::Error for AuthorizationBatchError {}
+
+impl std::fmt::Display for HypervisorError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for HypervisorError {}
+
+struct ManagedVm {
+    config: VmConfig,
+    profile: IsolationProfile,
+    state: VmState,
+    storage_attachments: Vec<StorageAttachment>,
+    network_attachments: Vec<NetworkAttachment>,
+    device_assignments: Vec<DeviceAssignment>,
+}
+
+/// Coordinates backend operations, lifecycle state, and resource reservations.
+pub struct HypervisorManager<B> {
+    backend: B,
+    resources: ResourceLedger,
+    vms: BTreeMap<u64, ManagedVm>,
+    store: Option<Box<dyn ManagerStore>>,
+    admission_policy: Option<Box<dyn VmAdmissionPolicy>>,
+}
+
+impl<B: VmBackend> HypervisorManager<B> {
+    /// Creates a manager with a backend and a caller-supplied resource ledger.
+    pub fn new(backend: B, resources: ResourceLedger) -> Self {
+        Self {
+            backend,
+            resources,
+            vms: BTreeMap::new(),
+            store: None,
+            admission_policy: None,
+        }
+    }
+
+    /// Installs or clears the consumer-defined start admission policy.
+    ///
+    /// The policy is checked for each start request before resource reservations,
+    /// persistence of start intent, or backend effects.
+    pub fn set_admission_policy(&mut self, policy: Option<Box<dyn VmAdmissionPolicy>>) {
+        self.admission_policy = policy;
+    }
+
+    /// Loads durable registrations and reconciles active records with the backend.
+    ///
+    /// Configure backend-specific launch data before calling this method. The
+    /// caller supplies host capacity because it is not persisted with VM state.
+    pub fn with_store(
+        backend: B,
+        resources: ResourceLedger,
+        mut store: Box<dyn ManagerStore>,
+    ) -> Result<Self, HypervisorError> {
+        let snapshot = store.load().map_err(store_error)?;
+        let mut manager = Self::new(backend, resources);
+        manager.store = Some(store);
+        let Some(snapshot) = snapshot else {
+            return Ok(manager);
+        };
+        snapshot.validate().map_err(store_error)?;
+
+        for persisted in &snapshot.vms {
+            let state = match persisted.state {
+                VmState::Stopped | VmState::Failed => persisted.state,
+                VmState::Starting | VmState::Running => {
+                    if manager
+                        .backend
+                        .check_running(persisted.vm_id)
+                        .map_err(HypervisorError::Backend)?
+                    {
+                        let supported = manager.backend.validate_profile(persisted.profile).is_ok()
+                            && manager
+                                .backend
+                                .validate_storage(persisted.vm_id, &persisted.storage_attachments)
+                                .is_ok()
+                            && manager
+                                .backend
+                                .validate_network(persisted.vm_id, &persisted.network_attachments)
+                                .is_ok()
+                            && manager
+                                .backend
+                                .validate_devices(persisted.vm_id, &persisted.device_assignments)
+                                .is_ok();
+                        match supported {
+                            true => VmState::Running,
+                            false => match manager.backend.stop_immediately(persisted.vm_id) {
+                                Ok(()) => VmState::Failed,
+                                Err(_) => VmState::Stopping,
+                            },
+                        }
+                    } else {
+                        VmState::Failed
+                    }
+                }
+                VmState::Stopping => {
+                    if manager
+                        .backend
+                        .check_running(persisted.vm_id)
+                        .map_err(HypervisorError::Backend)?
+                    {
+                        if (manager.backend.validate_profile(persisted.profile).is_err()
+                            || manager
+                                .backend
+                                .validate_storage(persisted.vm_id, &persisted.storage_attachments)
+                                .is_err()
+                            || manager
+                                .backend
+                                .validate_network(persisted.vm_id, &persisted.network_attachments)
+                                .is_err()
+                            || manager
+                                .backend
+                                .validate_devices(persisted.vm_id, &persisted.device_assignments)
+                                .is_err())
+                            && manager.backend.stop_immediately(persisted.vm_id).is_ok()
+                        {
+                            VmState::Failed
+                        } else {
+                            VmState::Stopping
+                        }
+                    } else {
+                        VmState::Stopped
+                    }
+                }
+            };
+            if matches!(state, VmState::Running | VmState::Stopping) {
+                manager
+                    .resources
+                    .reserve(persisted.vm_id, persisted.config)
+                    .map_err(HypervisorError::Reservation)?;
+            }
+            manager.vms.insert(
+                persisted.vm_id,
+                ManagedVm {
+                    config: persisted.config,
+                    profile: persisted.profile,
+                    state,
+                    storage_attachments: persisted.storage_attachments.clone(),
+                    network_attachments: persisted.network_attachments.clone(),
+                    device_assignments: persisted.device_assignments.clone(),
+                },
+            );
+        }
+
+        if manager.snapshot() != snapshot {
+            manager.persist()?;
+        }
+        Ok(manager)
+    }
+
+    /// Registers a valid VM configuration without reserving host resources.
+    pub fn register(&mut self, vm_id: u64, config: VmConfig) -> Result<(), HypervisorError> {
+        self.register_with_profile(vm_id, config, IsolationProfile::Standard)
+    }
+
+    /// Registers a VM with an explicit isolation profile.
+    pub fn register_with_profile(
+        &mut self,
+        vm_id: u64,
+        config: VmConfig,
+        profile: IsolationProfile,
+    ) -> Result<(), HypervisorError> {
+        if self.vms.contains_key(&vm_id) {
+            return Err(HypervisorError::DuplicateVm { vm_id });
+        }
+        validate_vm(&config).map_err(HypervisorError::InvalidConfig)?;
+        self.vms.insert(
+            vm_id,
+            ManagedVm {
+                config,
+                profile,
+                state: VmState::Stopped,
+                storage_attachments: Vec::new(),
+                network_attachments: Vec::new(),
+                device_assignments: Vec::new(),
+            },
+        );
+        if let Err(error) = self.persist() {
+            self.vms.remove(&vm_id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Adds one storage volume to a stopped VM and persists the attachment.
+    pub fn attach_storage(
+        &mut self,
+        vm_id: u64,
+        attachment: StorageAttachment,
+    ) -> Result<(), HypervisorError> {
+        let mut attachments = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?
+            .storage_attachments
+            .clone();
+        attachments.push(attachment);
+        self.set_storage_attachments(vm_id, attachments)
+    }
+
+    /// Removes one storage volume from a stopped VM and persists the change.
+    pub fn detach_storage(&mut self, vm_id: u64, volume_id: u64) -> Result<(), HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        let mut attachments = vm.storage_attachments.clone();
+        let Some(index) = attachments
+            .iter()
+            .position(|item| item.volume_id == volume_id)
+        else {
+            return Err(HypervisorError::UnknownStorageVolume { vm_id, volume_id });
+        };
+        attachments.remove(index);
+        self.set_storage_attachments(vm_id, attachments)
+    }
+
+    /// Returns storage attachments in their configured order.
+    pub fn storage_attachments(&self, vm_id: u64) -> Option<&[StorageAttachment]> {
+        self.vms
+            .get(&vm_id)
+            .map(|vm| vm.storage_attachments.as_slice())
+    }
+
+    /// Atomically replaces all storage attachment metadata for a stopped VM.
+    ///
+    /// Backend launch configuration is verified at start and during recovery.
+    pub fn set_storage_attachments(
+        &mut self,
+        vm_id: u64,
+        attachments: Vec<StorageAttachment>,
+    ) -> Result<(), HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        if vm.state != VmState::Stopped {
+            return Err(HypervisorError::StorageBusy {
+                vm_id,
+                state: vm.state,
+            });
+        }
+        validate_storage_attachments(&attachments).map_err(HypervisorError::StorageAttachment)?;
+        let previous = std::mem::replace(
+            &mut self
+                .vms
+                .get_mut(&vm_id)
+                .expect("VM checked above")
+                .storage_attachments,
+            attachments,
+        );
+        if let Err(error) = self.persist() {
+            self.vms
+                .get_mut(&vm_id)
+                .expect("VM checked above")
+                .storage_attachments = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Adds one network interface to a stopped VM and persists the attachment.
+    pub fn attach_network(
+        &mut self,
+        vm_id: u64,
+        attachment: NetworkAttachment,
+    ) -> Result<(), HypervisorError> {
+        let mut attachments = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?
+            .network_attachments
+            .clone();
+        attachments.push(attachment);
+        self.set_network_attachments(vm_id, attachments)
+    }
+
+    /// Removes one guest network device from a stopped VM and persists the change.
+    pub fn detach_network(&mut self, vm_id: u64, device_id: &str) -> Result<(), HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        let mut attachments = vm.network_attachments.clone();
+        let Some(index) = attachments
+            .iter()
+            .position(|item| item.device_id == device_id)
+        else {
+            return Err(HypervisorError::UnknownNetworkDevice {
+                vm_id,
+                device_id: device_id.to_owned(),
+            });
+        };
+        attachments.remove(index);
+        self.set_network_attachments(vm_id, attachments)
+    }
+
+    /// Returns network attachments in their configured order.
+    pub fn network_attachments(&self, vm_id: u64) -> Option<&[NetworkAttachment]> {
+        self.vms
+            .get(&vm_id)
+            .map(|vm| vm.network_attachments.as_slice())
+    }
+
+    /// Atomically replaces all network attachment metadata for a stopped VM.
+    ///
+    /// Backend launch configuration is verified at start and during recovery.
+    pub fn set_network_attachments(
+        &mut self,
+        vm_id: u64,
+        attachments: Vec<NetworkAttachment>,
+    ) -> Result<(), HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        if vm.state != VmState::Stopped {
+            return Err(HypervisorError::NetworkBusy {
+                vm_id,
+                state: vm.state,
+            });
+        }
+        validate_network_attachments(&attachments).map_err(HypervisorError::NetworkAttachment)?;
+        let previous = std::mem::replace(
+            &mut self
+                .vms
+                .get_mut(&vm_id)
+                .expect("VM checked above")
+                .network_attachments,
+            attachments,
+        );
+        if let Err(error) = self.persist() {
+            self.vms
+                .get_mut(&vm_id)
+                .expect("VM checked above")
+                .network_attachments = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Adds one device assignment to a stopped VM and persists the metadata.
+    pub fn attach_device(
+        &mut self,
+        vm_id: u64,
+        assignment: DeviceAssignment,
+    ) -> Result<(), HypervisorError> {
+        let mut assignments = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?
+            .device_assignments
+            .clone();
+        assignments.push(assignment);
+        self.set_device_assignments(vm_id, assignments)
+    }
+
+    /// Removes one device from a stopped VM and persists the metadata.
+    pub fn detach_device(&mut self, vm_id: u64, device_id: &str) -> Result<(), HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        let mut assignments = vm.device_assignments.clone();
+        let Some(index) = assignments
+            .iter()
+            .position(|item| item.device_id == device_id)
+        else {
+            return Err(HypervisorError::UnknownDeviceAssignment {
+                vm_id,
+                device_id: device_id.to_owned(),
+            });
+        };
+        assignments.remove(index);
+        self.set_device_assignments(vm_id, assignments)
+    }
+
+    /// Returns configured device assignments in their stored order.
+    pub fn device_assignments(&self, vm_id: u64) -> Option<&[DeviceAssignment]> {
+        self.vms
+            .get(&vm_id)
+            .map(|vm| vm.device_assignments.as_slice())
+    }
+
+    /// Atomically replaces all device assignment metadata for a stopped VM.
+    /// Actual host assignment remains a backend responsibility.
+    pub fn set_device_assignments(
+        &mut self,
+        vm_id: u64,
+        assignments: Vec<DeviceAssignment>,
+    ) -> Result<(), HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        if vm.state != VmState::Stopped {
+            return Err(HypervisorError::DeviceBusy {
+                vm_id,
+                state: vm.state,
+            });
+        }
+        validate_device_assignments(&assignments).map_err(HypervisorError::DeviceAssignment)?;
+        for assignment in &assignments {
+            if let Some((owner_vm_id, _)) = self.vms.iter().find(|(other_vm_id, other_vm)| {
+                **other_vm_id != vm_id
+                    && other_vm
+                        .device_assignments
+                        .iter()
+                        .any(|item| item.device_id == assignment.device_id)
+            }) {
+                return Err(HypervisorError::DeviceAlreadyConfigured {
+                    device_id: assignment.device_id.clone(),
+                    owner_vm_id: *owner_vm_id,
+                });
+            }
+        }
+        let previous = std::mem::replace(
+            &mut self
+                .vms
+                .get_mut(&vm_id)
+                .expect("VM checked above")
+                .device_assignments,
+            assignments,
+        );
+        if let Err(error) = self.persist() {
+            self.vms
+                .get_mut(&vm_id)
+                .expect("VM checked above")
+                .device_assignments = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Reserves resources and starts a registered VM.
+    pub fn start(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        let config = vm.config;
+        let profile = vm.profile;
+        let storage = vm.storage_attachments.clone();
+        let networks = vm.network_attachments.clone();
+        let devices = vm.device_assignments.clone();
+        let next =
+            transition(vm.state, VmEvent::StartRequested).map_err(HypervisorError::Lifecycle)?;
+        self.backend
+            .validate_profile(profile)
+            .map_err(HypervisorError::SecurityProfile)?;
+        self.backend
+            .validate_storage(vm_id, &storage)
+            .map_err(HypervisorError::StorageBackend)?;
+        self.backend
+            .validate_network(vm_id, &networks)
+            .map_err(HypervisorError::NetworkBackend)?;
+        self.backend
+            .validate_devices(vm_id, &devices)
+            .map_err(HypervisorError::DeviceBackend)?;
+        if let Some(policy) = &mut self.admission_policy {
+            policy
+                .admit(vm_id, config, profile)
+                .map_err(HypervisorError::Admission)?;
+        }
+        self.resources
+            .reserve(vm_id, config)
+            .map_err(HypervisorError::Reservation)?;
+        self.vms.get_mut(&vm_id).expect("VM checked above").state = next;
+        if let Err(error) = self.persist() {
+            self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Stopped;
+            self.resources
+                .release(vm_id)
+                .map_err(HypervisorError::Reservation)?;
+            return Err(error);
+        }
+
+        match self
+            .backend
+            .start(vm_id, config, profile, &storage, &networks, &devices)
+        {
+            Ok(()) => {
+                let running =
+                    transition(next, VmEvent::Started).map_err(HypervisorError::Lifecycle)?;
+                self.vms.get_mut(&vm_id).expect("VM checked above").state = running;
+                self.persist()
+            }
+            Err(error) => {
+                self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Failed;
+                self.resources
+                    .release(vm_id)
+                    .map_err(HypervisorError::Reservation)?;
+                self.persist()?;
+                Err(HypervisorError::Backend(error))
+            }
+        }
+    }
+
+    /// Stops a running VM. A failed backend stop remains reserved and can be retried.
+    pub fn stop(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        let state = vm.state;
+        let previous_state = state;
+        match state {
+            VmState::Running => {
+                let stopping = transition(state, VmEvent::StopRequested)
+                    .map_err(HypervisorError::Lifecycle)?;
+                self.vms.get_mut(&vm_id).expect("VM checked above").state = stopping;
+            }
+            VmState::Stopping => {}
+            _ => {
+                return Err(HypervisorError::Lifecycle(
+                    LifecycleError::InvalidTransition {
+                        state,
+                        event: VmEvent::StopRequested,
+                    },
+                ));
+            }
+        }
+
+        if previous_state != VmState::Stopping {
+            if let Err(error) = self.persist() {
+                self.vms.get_mut(&vm_id).expect("VM checked above").state = previous_state;
+                return Err(error);
+            }
+        }
+
+        self.backend.stop(vm_id).map_err(HypervisorError::Backend)?;
+        self.resources
+            .release(vm_id)
+            .map_err(HypervisorError::Reservation)?;
+        self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Stopped;
+        self.persist()
+    }
+
+    /// Stops a VM without allowing a guest shutdown grace period.
+    ///
+    /// This operation is intended for explicit security revocation and lease
+    /// expiry. It persists the stop intent before the backend effect and keeps
+    /// resource reservations if the backend cannot confirm that the VM stopped.
+    pub fn stop_immediately(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
+        let state = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?
+            .state;
+        if matches!(state, VmState::Stopped | VmState::Failed) {
+            return Ok(());
+        }
+        let previous_state = state;
+        if state == VmState::Running {
+            let stopping =
+                transition(state, VmEvent::StopRequested).map_err(HypervisorError::Lifecycle)?;
+            self.vms.get_mut(&vm_id).expect("VM checked above").state = stopping;
+            if let Err(error) = self.persist() {
+                self.vms.get_mut(&vm_id).expect("VM checked above").state = previous_state;
+                return Err(error);
+            }
+        } else if state != VmState::Stopping {
+            return Err(HypervisorError::Lifecycle(
+                LifecycleError::InvalidTransition {
+                    state,
+                    event: VmEvent::StopRequested,
+                },
+            ));
+        }
+
+        self.backend
+            .stop_immediately(vm_id)
+            .map_err(HypervisorError::Backend)?;
+        self.resources
+            .release(vm_id)
+            .map_err(HypervisorError::Reservation)?;
+        self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Stopped;
+        self.persist()
+    }
+
+    /// Applies a runtime authorization decision to one registered VM.
+    ///
+    /// Expired leases stop an active VM. Explicit revocation first asks the
+    /// consumer to invalidate credentials, then attempts VM shutdown even if
+    /// credential invalidation failed. This method applies a decision supplied
+    /// by a runtime controller. It does not poll a remote service or track lease
+    /// deadlines itself.
+    pub fn apply_authorization_decision(
+        &mut self,
+        vm_id: u64,
+        decision: AuthorizationDecision,
+        credential_invalidator: &mut dyn CredentialInvalidator,
+    ) -> Result<(), AuthorizationEnforcementError> {
+        if decision == AuthorizationDecision::Valid {
+            return Ok(());
+        }
+
+        let credential_invalidation = if decision == AuthorizationDecision::Revoked {
+            credential_invalidator.invalidate(vm_id).err()
+        } else {
+            None
+        };
+
+        let vm_shutdown = match self.state(vm_id) {
+            Some(VmState::Running | VmState::Stopping) => self.stop_immediately(vm_id).err(),
+            Some(VmState::Stopped | VmState::Failed) => None,
+            Some(VmState::Starting) => Some(HypervisorError::Lifecycle(
+                LifecycleError::InvalidTransition {
+                    state: VmState::Starting,
+                    event: VmEvent::StopRequested,
+                },
+            )),
+            None => Some(HypervisorError::UnknownVm { vm_id }),
+        };
+
+        if credential_invalidation.is_some() || vm_shutdown.is_some() {
+            Err(AuthorizationEnforcementError {
+                authorization_check: None,
+                credential_invalidation,
+                vm_shutdown,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Checks the consumer's runtime authorization source and enforces its decision.
+    ///
+    /// If the controller cannot provide a trusted local decision, the manager
+    /// attempts immediate shutdown and returns the check error. Consumers that
+    /// allow temporary provider outages should return their cached lease state
+    /// until its locally tracked deadline instead of returning an error.
+    pub fn reconcile_authorization(
+        &mut self,
+        vm_id: u64,
+        controller: &mut dyn RuntimeAuthorizationController,
+        credential_invalidator: &mut dyn CredentialInvalidator,
+    ) -> Result<(), AuthorizationEnforcementError> {
+        let decision = match controller.decision(vm_id) {
+            Ok(decision) => decision,
+            Err(authorization_check) => {
+                let vm_shutdown = match self.state(vm_id) {
+                    Some(VmState::Running | VmState::Stopping) => {
+                        self.stop_immediately(vm_id).err()
+                    }
+                    Some(VmState::Stopped | VmState::Failed) | None => None,
+                    Some(VmState::Starting) => Some(HypervisorError::Lifecycle(
+                        LifecycleError::InvalidTransition {
+                            state: VmState::Starting,
+                            event: VmEvent::StopRequested,
+                        },
+                    )),
+                };
+                return Err(AuthorizationEnforcementError {
+                    authorization_check: Some(authorization_check),
+                    credential_invalidation: None,
+                    vm_shutdown,
+                });
+            }
+        };
+        self.apply_authorization_decision(vm_id, decision, credential_invalidator)
+    }
+
+    /// Checks runtime authorization for every registered VM.
+    ///
+    /// Each VM is checked even when an earlier check or shutdown fails. The
+    /// returned map preserves failures by VM identity so a consumer scheduler
+    /// can report and retry individual cleanup work.
+    pub fn reconcile_all_authorization(
+        &mut self,
+        controller: &mut dyn RuntimeAuthorizationController,
+        credential_invalidator: &mut dyn CredentialInvalidator,
+    ) -> Result<(), AuthorizationBatchError> {
+        let vm_ids: Vec<_> = self.vms.keys().copied().collect();
+        let mut failures = BTreeMap::new();
+        for vm_id in vm_ids {
+            if let Err(error) =
+                self.reconcile_authorization(vm_id, controller, credential_invalidator)
+            {
+                failures.insert(vm_id, error);
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(AuthorizationBatchError { failures })
+        }
+    }
+
+    /// Reconciles manager state with the backend after an out-of-band exit.
+    ///
+    /// A VM found stopped while `Running` becomes `Failed`. A VM already in
+    /// `Stopping` becomes `Stopped`. If a live VM's profile is no longer
+    /// supported, reconciliation attempts immediate shutdown. Failed shutdown
+    /// retains the `Stopping` state and resources so it can be retried.
+    pub fn reconcile(&mut self, vm_id: u64) -> Result<VmState, HypervisorError> {
+        let state = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?
+            .state;
+        let profile = self.vms.get(&vm_id).expect("VM checked above").profile;
+        if !matches!(state, VmState::Running | VmState::Stopping) {
+            return Ok(state);
+        }
+
+        let is_running = self
+            .backend
+            .check_running(vm_id)
+            .map_err(HypervisorError::Backend)?;
+        if is_running {
+            let storage = self
+                .vms
+                .get(&vm_id)
+                .expect("VM checked above")
+                .storage_attachments
+                .clone();
+            if self.backend.validate_profile(profile).is_err()
+                || self.backend.validate_storage(vm_id, &storage).is_err()
+            {
+                if state == VmState::Running {
+                    self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Stopping;
+                    if let Err(error) = self.persist() {
+                        self.vms.get_mut(&vm_id).expect("VM checked above").state = state;
+                        return Err(error);
+                    }
+                }
+                self.backend
+                    .stop_immediately(vm_id)
+                    .map_err(HypervisorError::Backend)?;
+                self.resources
+                    .release(vm_id)
+                    .map_err(HypervisorError::Reservation)?;
+                self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Failed;
+                self.persist()?;
+                return Ok(VmState::Failed);
+            }
+            return Ok(state);
+        }
+
+        let next_state = match state {
+            VmState::Running => VmState::Failed,
+            VmState::Stopping => VmState::Stopped,
+            _ => unreachable!("state was checked above"),
+        };
+        self.resources
+            .release(vm_id)
+            .map_err(HypervisorError::Reservation)?;
+        self.vms.get_mut(&vm_id).expect("VM checked above").state = next_state;
+        self.persist()?;
+        Ok(next_state)
+    }
+
+    /// Returns the currently known lifecycle state for a registered VM.
+    pub fn state(&self, vm_id: u64) -> Option<VmState> {
+        self.vms.get(&vm_id).map(|vm| vm.state)
+    }
+
+    /// Returns the configured isolation profile for a registered VM.
+    pub fn profile(&self, vm_id: u64) -> Option<IsolationProfile> {
+        self.vms.get(&vm_id).map(|vm| vm.profile)
+    }
+
+    /// Returns the manager's resource ledger.
+    pub fn resources(&self) -> &ResourceLedger {
+        &self.resources
+    }
+
+    /// Returns the backend for read-only inspection.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Returns the backend for operations that require mutable access.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    fn snapshot(&self) -> ManagerSnapshot {
+        ManagerSnapshot {
+            vms: self
+                .vms
+                .iter()
+                .map(|(vm_id, vm)| VmSnapshot {
+                    vm_id: *vm_id,
+                    config: vm.config,
+                    profile: vm.profile,
+                    state: vm.state,
+                    storage_attachments: vm.storage_attachments.clone(),
+                    network_attachments: vm.network_attachments.clone(),
+                    device_assignments: vm.device_assignments.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn persist(&mut self) -> Result<(), HypervisorError> {
+        let snapshot = self.snapshot();
+        if let Some(store) = &mut self.store {
+            store.save(&snapshot).map_err(store_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn store_error(error: StoreError) -> HypervisorError {
+    HypervisorError::Store(error.to_string())
+}
