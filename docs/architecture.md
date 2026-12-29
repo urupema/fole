@@ -162,6 +162,42 @@ backend sends QMP `quit` without the normal guest grace period and kills an
 owned child if it remains alive after one second. A detached process that
 ignores QMP cannot be force-killed by the current adapter.
 
+The QEMU backend confirms an exit only by reaping a child that it started. For a
+detached process, neither a lost QMP session nor a refused or missing socket
+proves an exit: a live process can lose its session, and its socket file can be
+removed by something else. The adapter reconnects while the socket answers.
+Otherwise it returns `LivenessUnknown` and leaves the socket in place.
+
+After reaping its own child, the adapter removes the QMP socket only if the path
+still holds the socket it recorded: same device, inode, and creation time where
+the filesystem reports one, and still a socket. Creation time matters because
+inode numbers can be reused. That socket must also refuse connections, because
+another process can hold the same listener after the child exits, for example by
+inheriting it. Anything else at the path is left alone. A child can
+also bind its socket and exit before the adapter sees it, for example with a bad
+disk path. The adapter then removes a socket that appeared during that launch
+only if it refuses connections. The checks and the removal are separate system
+calls, so the runtime directory must stay private to one manager. A socket that is
+kept blocks a new `start` of that VM while it exists.
+
+This has a real cost. **A detached VM cannot currently be confirmed as stopped,
+even after a normal, successful shutdown:**
+
+- `stop` and `stop_immediately` still send their QMP requests, but return an
+  error. The VM stays `Stopping` and keeps its resources, and retries give the
+  same result.
+- If an active VM's process is unreachable when a manager restarts, including
+  after a host reboot, `with_store` returns an error. That blocks recovery of
+  every VM in the store. The saved state is not changed.
+- `start` refuses a VM whose socket exists but does not answer. When no socket
+  exists and the backend has no earlier record of the VM, `start` proceeds and
+  relies on the manager's recorded state.
+
+Fole has no operation to resolve these states. An operator must establish that
+the process is gone by other means and repair the saved state outside the
+library. The fix is positive exit evidence, such as a persisted process identity
+that is safe against PID reuse. That is not implemented.
+
 Still needed are a durable lease source and stale-response policy, and a durable
 credential invalidation integration. Fole does not run a background monitor. A
 consumer must continue scheduling reconciliation during connectivity loss so an
@@ -263,6 +299,53 @@ v3 records with no network attachments, and v4 records with no device
 assignments.
 The QEMU adapter requires a matching launch disk for each attachment, checks
 access-mode parity, and maps the boot role to QEMU boot order.
+
+#### Inherited disk descriptors
+
+A launcher can open and claim a VM's disks, then start the manager as a child
+with those descriptors. `QemuInheritedDiskConfig` binds one descriptor number to
+a volume ID, device ID, role, and access mode. Path disks and inherited disks
+together must match the persisted attachments one-to-one. Mapping a launcher's
+own format to this type belongs to the consumer.
+
+QEMU receives each descriptor with `-add-fd` and opens it as `/dev/fdset/N` below
+a raw node. Both block nodes carry the access mode, because QEMU accepts only a
+descriptor with exactly the requested mode. Block devices need QEMU's
+`host_device` driver and regular files need `file`, so the configuration states
+the kind and the launch check compares it with the open descriptor.
+
+The crate forbids unsafe code and does not change caller descriptors. It relies on
+`Command` leaving inheritable descriptors open in the child, and reads
+`/proc/self/fdinfo` before each launch to reject a descriptor that is closed,
+close-on-exec, in the wrong mode, of the wrong kind, or open on the same storage
+as another disk of the VM. For every VM, with or without inherited disks, it then
+lists `/proc/self/fd` and rejects any other descriptor from 3 up that is not
+close-on-exec, with `UnexpectedInheritedFd`. Descriptors 0 to 2 are exempt because
+the backend redirects them. If the list cannot be read, the start fails with
+`InheritedDisksUnsupported`. Other Unix systems, and architectures whose `O_CLOEXEC`
+value is not known to match, return `InheritedDisksUnsupported`, so no VM starts
+there, not even one with path disks only. The `qemu` module does not exist on non-Unix systems.
+
+Limits:
+
+- **No confidentiality.** This is a data path. The host, QEMU, and every process
+  holding the descriptor can read the contents, and write them if it is writable.
+- A child receives every inheritable descriptor of its parent. Starts are refused
+  while a descriptor listed for another VM in the same backend would leak. Unlisted
+  descriptors are rejected for every VM, so a manager whose launcher leaks an
+  inheritable descriptor cannot start any VM until that is fixed. Children spawned by the consumer are not covered. One
+  manager process per VM is the simplest safe arrangement.
+- The descriptor checks and the spawn are separate steps, and the list is not read
+  atomically. Another thread can open an inheritable descriptor, clear
+  close-on-exec, or replace a listed descriptor after it was checked, and QEMU then
+  receives the result undetected. Fole cannot close this gap without unsafe code or
+  changes to caller descriptors. No other thread may do any of these during a start.
+- Fole takes no lock and does not verify that a descriptor is the volume its ID
+  names. That remains with the launcher.
+- Recovery and reattachment validate metadata only, since a running QEMU has its
+  own copies. A new start needs open descriptors again.
+- Integration tests use regular files. The `host_device` path has not been tested
+  with a real block device, which needs host privileges.
 
 Volume creation, deletion, snapshots, encryption, content inspection, and
 hotplug remain consumer or adapter responsibilities. Persisted attachment IDs

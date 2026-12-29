@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{ffi::OsString, os::fd::RawFd, path::PathBuf};
 
 use crate::{
     device::{validate_device_assignments, DeviceAssignment, DeviceAssignmentError},
@@ -42,6 +42,60 @@ pub struct QemuDiskConfig {
     pub format: DiskFormat,
     /// Whether the guest must receive read-only access.
     pub read_only: bool,
+}
+
+/// What an inherited disk descriptor refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QemuInheritedDiskKind {
+    /// Host block device, such as a disk partition.
+    BlockDevice,
+    /// Regular file with raw contents.
+    RegularFile,
+}
+
+/// A raw disk whose open descriptor this process inherited from its launcher.
+///
+/// Every field except `fd` and `kind` must equal the persisted
+/// [`StorageAttachment`] with the same `device_id`.
+///
+/// The launcher or consumer owns the descriptor. It must stay open, must not be
+/// close-on-exec, and must have exactly the access mode in `access` when the VM
+/// starts. Fole never changes, duplicates, or closes it. See
+/// [`QemuBackend::set_inherited_disks`] for the launch rules.
+///
+/// This is a data path only. It gives no confidentiality: the host, QEMU, and
+/// every other process holding the descriptor can access the disk contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuInheritedDiskConfig {
+    /// Descriptor number in this process and in QEMU. Must be 3 or higher.
+    pub fd: RawFd,
+    /// Consumer-owned volume identity. All `u64` values are valid.
+    pub volume_id: u64,
+    /// Stable guest device identifier. QEMU requires it to start with a letter.
+    pub device_id: String,
+    /// Whether the guest boots from this disk.
+    pub role: StorageRole,
+    /// Guest access, equal to the access mode of the open descriptor.
+    pub access: StorageAccess,
+    /// Selects the QEMU driver, which differs for block devices and files.
+    pub kind: QemuInheritedDiskKind,
+}
+
+/// Persisted attachments and QEMU-specific devices bound to one launch.
+///
+/// Set the needed fields and take the rest from [`Default`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QemuBindings<'a> {
+    /// Persisted attachments for all path-based and inherited disks.
+    pub storage: &'a [StorageAttachment],
+    /// Persisted attachments for the launch network interfaces.
+    pub networks: &'a [NetworkAttachment],
+    /// Vhost-user devices, matched to `devices`.
+    pub vhost_user_devices: &'a [QemuVhostUserDeviceConfig],
+    /// Persisted device assignments.
+    pub devices: &'a [DeviceAssignment],
+    /// Inherited disks, matched to `storage` with `QemuLaunchConfig::disks`.
+    pub inherited_disks: &'a [QemuInheritedDiskConfig],
 }
 
 /// Host-side network transport used by one QEMU network device.
@@ -135,6 +189,28 @@ pub enum QemuConfigError {
     StorageDeviceMismatch,
     /// Guest access mode differs from the configured QEMU block device.
     StorageAccessMismatch(String),
+    /// Persisted volume identity of this guest device differs from its disk.
+    StorageVolumeMismatch(String),
+    /// Persisted role of this guest device differs from its disk.
+    StorageRoleMismatch(String),
+    /// Inherited descriptor is negative or a standard stream.
+    InvalidInheritedFd(RawFd),
+    /// Inherited descriptor is used by more than one disk.
+    DuplicateInheritedFd(RawFd),
+    /// Inherited descriptor is not open in this process.
+    InheritedFdNotOpen(RawFd),
+    /// Inherited descriptor is close-on-exec, so QEMU would not receive it.
+    InheritedFdNotInheritable(RawFd),
+    /// Descriptor's access mode is not exactly the configured one.
+    InheritedFdAccessMismatch(RawFd),
+    /// Descriptor does not refer to the configured kind of storage.
+    InheritedFdKindMismatch(RawFd),
+    /// Descriptor refers to the same storage as an earlier disk of this VM.
+    DuplicateInheritedFdTarget(RawFd),
+    /// QEMU would receive this open descriptor, but no inherited disk of the VM lists it.
+    UnexpectedInheritedFd(RawFd),
+    /// Descriptors cannot be checked here. This needs Linux with `/proc` mounted.
+    InheritedDisksUnsupported,
     /// Network attachment identities failed validation.
     InvalidNetworkAttachments(NetworkAttachmentError),
     /// Launch interfaces and persisted network attachments do not match.
@@ -168,7 +244,7 @@ pub fn build_arguments(
     resources: VmConfig,
     qmp_path: &str,
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    build_arguments_inner(launch, resources, qmp_path, None, None, &[])
+    build_arguments_inner(launch, resources, qmp_path, None, None, &[], &[])
 }
 
 /// Builds QEMU arguments and applies persisted storage roles and access policy.
@@ -178,7 +254,7 @@ pub fn build_arguments_for_storage(
     qmp_path: &str,
     storage: &[StorageAttachment],
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    build_arguments_inner(launch, resources, qmp_path, Some(storage), None, &[])
+    build_arguments_inner(launch, resources, qmp_path, Some(storage), None, &[], &[])
 }
 
 /// Builds QEMU arguments and validates persisted storage and network bindings.
@@ -202,14 +278,39 @@ pub fn build_arguments_for_devices(
     vhost_user_devices: &[QemuVhostUserDeviceConfig],
     devices: &[DeviceAssignment],
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    validate_devices_for_launch(launch, vhost_user_devices, devices)?;
+    build_arguments_for_bindings(
+        launch,
+        resources,
+        qmp_path,
+        &QemuBindings {
+            storage,
+            networks,
+            vhost_user_devices,
+            devices,
+            inherited_disks: &[],
+        },
+    )
+}
+
+/// Builds QEMU arguments for all supported bindings, including inherited disks.
+///
+/// This does not look at the descriptors themselves. [`verify_inherited_disks`]
+/// does, and [`QemuBackend`] runs it before each launch.
+pub fn build_arguments_for_bindings(
+    launch: &QemuLaunchConfig,
+    resources: VmConfig,
+    qmp_path: &str,
+    bindings: &QemuBindings<'_>,
+) -> Result<Vec<OsString>, QemuConfigError> {
+    validate_devices_for_launch(launch, bindings.vhost_user_devices, bindings.devices)?;
     build_arguments_inner(
         launch,
         resources,
         qmp_path,
-        Some(storage),
-        Some(networks),
-        vhost_user_devices,
+        Some(bindings.storage),
+        Some(bindings.networks),
+        bindings.vhost_user_devices,
+        bindings.inherited_disks,
     )
 }
 
@@ -220,10 +321,11 @@ fn build_arguments_inner(
     storage: Option<&[StorageAttachment]>,
     networks: Option<&[NetworkAttachment]>,
     vhost_user_devices: &[QemuVhostUserDeviceConfig],
+    inherited_disks: &[QemuInheritedDiskConfig],
 ) -> Result<Vec<OsString>, QemuConfigError> {
     validate_vm(&resources).map_err(QemuConfigError::InvalidResources)?;
     if let Some(storage) = storage {
-        validate_storage_for_launch(launch, storage)?;
+        validate_storage_for_launch(launch, inherited_disks, storage)?;
     }
     if let Some(networks) = networks {
         validate_network_for_launch(launch, networks)?;
@@ -245,6 +347,11 @@ fn build_arguments_inner(
             .ok_or(QemuConfigError::NonUtf8DiskPath)?;
         if disk_path.is_empty() || disk_path.chars().any(char::is_control) {
             return Err(QemuConfigError::InvalidDiskPath);
+        }
+    }
+    for disk in inherited_disks {
+        if !ids.insert(disk.device_id.clone()) {
+            return Err(QemuConfigError::DuplicateDeviceId(disk.device_id.clone()));
         }
     }
     for network in &launch.networks {
@@ -337,6 +444,36 @@ fn build_arguments_inner(
             .into(),
         ]);
     }
+    for disk in inherited_disks {
+        let QemuInheritedDiskConfig { fd, device_id, .. } = disk;
+        // QEMU limits node names to 31 bytes, so they use the descriptor number
+        // instead of the device ID.
+        let node = format!("fole-fd{fd}");
+        let driver = match disk.kind {
+            QemuInheritedDiskKind::BlockDevice => "host_device",
+            QemuInheritedDiskKind::RegularFile => "file",
+        };
+        // Both nodes need the mode: QEMU looks for a descriptor in the set whose
+        // access mode is exactly the one that the protocol node requests.
+        let read_only = match disk.access {
+            StorageAccess::ReadOnly => "on",
+            StorageAccess::ReadWrite => "off",
+        };
+        let boot_index = match disk.role {
+            StorageRole::Boot => ",bootindex=1",
+            StorageRole::Data => "",
+        };
+        arguments.extend([
+            "-add-fd".into(),
+            format!("fd={fd},set={fd}").into(),
+            "-blockdev".into(),
+            format!("driver={driver},node-name={node}-file,filename=/dev/fdset/{fd},read-only={read_only}").into(),
+            "-blockdev".into(),
+            format!("driver=raw,node-name={node}-disk,file={node}-file,read-only={read_only}").into(),
+            "-device".into(),
+            format!("virtio-blk-pci,drive={node}-disk,id={device_id}{boot_index}").into(),
+        ]);
+    }
     for network in &launch.networks {
         let netdev = match &network.backend {
             QemuNetworkBackend::User => format!("user,id={}", network.id),
@@ -403,11 +540,36 @@ fn build_arguments_inner(
 
 fn validate_storage_for_launch(
     launch: &QemuLaunchConfig,
+    inherited_disks: &[QemuInheritedDiskConfig],
     storage: &[StorageAttachment],
 ) -> Result<(), QemuConfigError> {
+    validate_inherited_disks(inherited_disks)?;
     validate_storage_attachments(storage).map_err(QemuConfigError::InvalidStorageAttachments)?;
-    if launch.disks.len() != storage.len() {
+    // Attachment IDs are unique, so equal counts and full coverage make this
+    // one-to-one, even when a path disk and an inherited disk share an ID.
+    let all_configured = storage.iter().all(|item| {
+        launch.disks.iter().any(|disk| disk.id == item.device_id)
+            || inherited_disks
+                .iter()
+                .any(|disk| disk.device_id == item.device_id)
+    });
+    if launch.disks.len() + inherited_disks.len() != storage.len() || !all_configured {
         return Err(QemuConfigError::StorageDeviceMismatch);
+    }
+    for disk in inherited_disks {
+        let id = &disk.device_id;
+        let Some(attachment) = storage.iter().find(|item| item.device_id == *id) else {
+            return Err(QemuConfigError::StorageDeviceMismatch);
+        };
+        if disk.volume_id != attachment.volume_id {
+            return Err(QemuConfigError::StorageVolumeMismatch(id.clone()));
+        }
+        if disk.role != attachment.role {
+            return Err(QemuConfigError::StorageRoleMismatch(id.clone()));
+        }
+        if disk.access != attachment.access {
+            return Err(QemuConfigError::StorageAccessMismatch(id.clone()));
+        }
     }
     for disk in &launch.disks {
         let Some(attachment) = storage.iter().find(|item| item.device_id == disk.id) else {
@@ -536,5 +698,8 @@ fn validate_name(value: &str) -> Result<(), ()> {
 }
 
 mod backend;
+mod inherited_disk;
 mod qmp;
 pub use backend::{QemuBackend, QemuBackendError};
+use inherited_disk::validate_inherited_disks;
+pub use inherited_disk::verify_inherited_disks;

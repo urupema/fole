@@ -92,6 +92,9 @@ pub trait VmBackend {
     /// Returns success only after the backend confirms the VM is inactive.
     fn stop_immediately(&mut self, vm_id: u64) -> Result<(), String>;
     /// Reports whether the backend still owns a live VM process.
+    ///
+    /// `Ok(false)` confirms an exit and lets the manager release resources.
+    /// Return an error when the backend cannot tell.
     fn check_running(&mut self, vm_id: u64) -> Result<bool, String>;
 }
 

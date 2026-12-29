@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 
 use super::{
-    build_arguments_for_devices,
+    build_arguments_for_bindings,
+    inherited_disk::{any_would_be_inherited, validate_inherited_disks},
     qmp::{QmpConnectError, QmpError, QmpSession},
     validate_devices_for_launch, validate_network_for_launch, validate_storage_for_launch,
-    QemuConfigError, QemuLaunchConfig, QemuVhostUserDeviceConfig,
+    verify_inherited_disks, QemuBindings, QemuConfigError, QemuInheritedDiskConfig,
+    QemuLaunchConfig, QemuVhostUserDeviceConfig,
 };
 use crate::network::NetworkAttachment;
 use crate::{
@@ -27,6 +29,8 @@ pub enum QemuBackendError {
     InvalidRuntimePath(PathBuf),
     /// QEMU launch arguments failed validation.
     Config(QemuConfigError),
+    /// Starting `vm_id` would also pass it an open disk descriptor of `owner_vm_id`.
+    InheritedDiskExposed { vm_id: u64, owner_vm_id: u64 },
     /// QEMU could not be started.
     Spawn(String),
     /// QMP connection or command failed.
@@ -35,6 +39,12 @@ pub enum QemuBackendError {
     Process(String),
     /// No live QEMU process was found for this VM identity.
     NotRunning { vm_id: u64 },
+    /// Nothing shows whether this VM's process is alive or has exited.
+    ///
+    /// The backend holds no process handle for it and cannot reach its QMP
+    /// socket. Treat the VM as possibly running: keep its resources reserved and
+    /// do not start it again.
+    LivenessUnknown { vm_id: u64 },
     /// The VM has no vhost-user device with this guest device identity.
     DeviceNotConfigured { vm_id: u64, guest_device_id: String },
     /// QEMU reported that the guest rejected the unplug request.
@@ -46,17 +56,51 @@ pub enum QemuBackendError {
 struct ManagedProcess {
     child: Option<std::process::Child>,
     qmp: QmpSession,
+    /// The socket file seen just before `qmp` connected. `None` is never removed.
+    socket: Option<SocketIdentity>,
+}
+
+/// Identifies one Unix socket file, independently of its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    device: u64,
+    inode: u64,
+    /// Filesystems can reuse an inode number as soon as a socket is unlinked.
+    /// `None` when the filesystem does not record creation times.
+    created: Option<std::time::SystemTime>,
+}
+
+/// What the backend can show about a VM process without guessing.
+enum Observation {
+    Running,
+    /// This backend reaped the process as its own child.
+    Exited,
+    /// No process is on record and no socket exists. A VM that never started
+    /// looks the same as a detached one whose socket was removed.
+    NoRecord,
 }
 
 /// Owns QEMU launch configurations and QMP sessions.
 ///
+/// No start launches QEMU while this process holds an open descriptor from 3 up that
+/// is inheritable and not an inherited disk of that VM. Where descriptors cannot be
+/// checked, which needs Linux with `/proc`, every start fails. See
+/// [`QemuBackend::set_inherited_disks`].
+///
 /// Dropping the backend detaches its control sessions. Running QEMU processes
 /// continue and can be reattached through their sockets by another backend.
+///
+/// Only a process this backend started can be confirmed as exited. A reattached
+/// process can be observed alive and asked to quit, but its exit is reported as
+/// [`QemuBackendError::LivenessUnknown`], so its stop is never confirmed.
 pub struct QemuBackend {
     runtime_directory: PathBuf,
     configurations: std::collections::BTreeMap<u64, QemuLaunchConfig>,
     vhost_user_devices: std::collections::BTreeMap<u64, Vec<QemuVhostUserDeviceConfig>>,
+    inherited_disks: std::collections::BTreeMap<u64, Vec<QemuInheritedDiskConfig>>,
     processes: std::collections::BTreeMap<u64, ManagedProcess>,
+    /// VMs whose latest process was reaped by this backend.
+    reaped: std::collections::BTreeSet<u64>,
     shutdown_timeout: std::time::Duration,
 }
 
@@ -67,7 +111,9 @@ impl QemuBackend {
             runtime_directory,
             configurations: std::collections::BTreeMap::new(),
             vhost_user_devices: std::collections::BTreeMap::new(),
+            inherited_disks: std::collections::BTreeMap::new(),
             processes: std::collections::BTreeMap::new(),
+            reaped: std::collections::BTreeSet::new(),
             shutdown_timeout: std::time::Duration::from_secs(30),
         }
     }
@@ -107,6 +153,66 @@ impl QemuBackend {
         self.configure_vm(vm_id, config)?;
         self.vhost_user_devices.insert(vm_id, devices);
         Ok(())
+    }
+
+    /// Sets the inherited disks of a configured VM, replacing any earlier list.
+    ///
+    /// Together with [`QemuLaunchConfig::disks`], the list must match the persisted
+    /// storage attachments one-to-one. Descriptors need not be open yet, so that a
+    /// restarted manager can recover a VM that is still running. A VM whose
+    /// process this backend already tracks is refused.
+    ///
+    /// Each start runs [`verify_inherited_disks`] first. The descriptors must stay
+    /// open until the start returns. QEMU then has its own copies, so the consumer
+    /// may close them, but must supply open ones for the next start.
+    ///
+    /// A child process receives every inheritable descriptor of its parent. Fole
+    /// cannot restrict that without changing the caller's descriptors, so a start
+    /// fails with [`QemuBackendError::InheritedDiskExposed`] while a descriptor
+    /// number listed for another VM is open and inheritable. Use one manager
+    /// process per VM, or close one VM's descriptors before starting the next and
+    /// do not reuse their numbers.
+    ///
+    /// Every start, including that of a VM without inherited disks, also fails with
+    /// [`QemuConfigError::UnexpectedInheritedFd`] while any other descriptor from 3
+    /// up is open and inheritable. The check and the spawn are separate steps, so no
+    /// other thread may open an inheritable descriptor or change descriptor flags
+    /// during a start. Fole does not control other processes that the consumer
+    /// spawns.
+    ///
+    /// This is a data path only and gives no confidentiality.
+    pub fn set_inherited_disks(
+        &mut self,
+        vm_id: u64,
+        disks: Vec<QemuInheritedDiskConfig>,
+    ) -> Result<(), QemuBackendError> {
+        if !self.configurations.contains_key(&vm_id) {
+            return Err(QemuBackendError::UnknownVm { vm_id });
+        }
+        if self.processes.contains_key(&vm_id) {
+            return Err(QemuBackendError::AlreadyRunning { vm_id });
+        }
+        validate_inherited_disks(&disks).map_err(QemuBackendError::Config)?;
+        self.inherited_disks.insert(vm_id, disks);
+        Ok(())
+    }
+
+    fn inherited_disks_for(&self, vm_id: u64) -> &[QemuInheritedDiskConfig] {
+        self.inherited_disks.get(&vm_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Checks that QEMU would receive this VM's disk descriptors and no other VM's.
+    fn check_inherited_disks(&self, vm_id: u64) -> Result<(), QemuBackendError> {
+        // First, because it names the VM that owns the descriptor. The check below
+        // would report only the number.
+        for (&owner_vm_id, disks) in &self.inherited_disks {
+            if owner_vm_id != vm_id
+                && any_would_be_inherited(disks).map_err(QemuBackendError::Config)?
+            {
+                return Err(QemuBackendError::InheritedDiskExposed { vm_id, owner_vm_id });
+            }
+        }
+        verify_inherited_disks(self.inherited_disks_for(vm_id)).map_err(QemuBackendError::Config)
     }
 
     /// Requests hot-unplug of one configured vhost-user device and waits for removal.
@@ -149,7 +255,7 @@ impl QemuBackend {
                 guest_device_id: guest_device_id.to_owned(),
             });
         }
-        if !self.is_running(vm_id)? {
+        if !matches!(self.observe(vm_id)?, Observation::Running) {
             return Err(QemuBackendError::NotRunning { vm_id });
         }
         let process = self
@@ -181,49 +287,85 @@ impl QemuBackend {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Checks process liveness and removes stale process and socket records.
+    /// Reports whether the VM process is alive.
+    ///
+    /// `Ok(false)` means that this backend reaped the process as its own child.
+    /// A reattached process that loses its QMP session is reconnected while its
+    /// socket still answers.
+    ///
+    /// Returns [`QemuBackendError::LivenessUnknown`] when the backend has no
+    /// process handle and the socket is closed or missing, because neither
+    /// proves an exit. This includes a VM that this backend never started.
+    /// Unconfirmed sockets are left in place.
     pub fn is_running(&mut self, vm_id: u64) -> Result<bool, QemuBackendError> {
+        match self.observe(vm_id)? {
+            Observation::Running => Ok(true),
+            Observation::Exited => Ok(false),
+            Observation::NoRecord => Err(QemuBackendError::LivenessUnknown { vm_id }),
+        }
+    }
+
+    fn observe(&mut self, vm_id: u64) -> Result<Observation, QemuBackendError> {
         self.check_runtime_directory()?;
+        let socket = self.socket_path(vm_id);
         if let Some(process) = self.processes.get_mut(&vm_id) {
-            if let Some(child) = process.child.as_mut() {
-                match child.try_wait() {
-                    Ok(None) => return Ok(true),
-                    Ok(Some(_)) => {
-                        self.processes.remove(&vm_id);
-                        let _ = std::fs::remove_file(self.socket_path(vm_id));
-                        return Ok(false);
-                    }
-                    Err(error) => return Err(QemuBackendError::Process(error.to_string())),
-                }
+            if process_exited(process, vm_id, &socket)? {
+                self.forget_reaped(vm_id);
+                return Ok(Observation::Exited);
             }
-            return match process.qmp.execute("query-version") {
-                Ok(()) => Ok(true),
-                Err(error) if error.is_disconnect() => {
-                    self.processes.remove(&vm_id);
-                    let _ = std::fs::remove_file(self.socket_path(vm_id));
-                    Ok(false)
-                }
-                Err(error) => Err(QemuBackendError::Qmp(error.to_string())),
-            };
+            return Ok(Observation::Running);
         }
 
-        let socket = self.socket_path(vm_id);
-        if !is_socket_file(&socket)
-            .map_err(|_| QemuBackendError::InvalidRuntimePath(socket.clone()))?
-        {
-            return Ok(false);
+        let identity = socket_identity(&socket)
+            .map_err(|_| QemuBackendError::InvalidRuntimePath(socket.clone()))?;
+        if identity.is_none() {
+            return Ok(if self.reaped.contains(&vm_id) {
+                Observation::Exited
+            } else {
+                Observation::NoRecord
+            });
         }
-        match QmpSession::connect(&socket) {
-            Ok(qmp) => {
-                self.processes
-                    .insert(vm_id, ManagedProcess { child: None, qmp });
-                Ok(true)
-            }
-            Err(QmpConnectError::NotListening) => {
-                let _ = std::fs::remove_file(socket);
-                Ok(false)
-            }
-            Err(QmpConnectError::Other(error)) => Err(QemuBackendError::Qmp(error)),
+        let qmp = QmpSession::connect(&socket).map_err(|error| match error {
+            QmpConnectError::NotListening => QemuBackendError::LivenessUnknown { vm_id },
+            QmpConnectError::Other(error) => QemuBackendError::Qmp(error),
+        })?;
+        self.reaped.remove(&vm_id);
+        self.processes.insert(
+            vm_id,
+            ManagedProcess {
+                child: None,
+                qmp,
+                socket: identity,
+            },
+        );
+        Ok(Observation::Running)
+    }
+
+    /// Drops the record of a child that this backend has reaped, and its socket
+    /// unless something else now occupies the path or still listens on it.
+    fn forget_reaped(&mut self, vm_id: u64) {
+        let socket = self
+            .processes
+            .remove(&vm_id)
+            .and_then(|process| process.socket);
+        self.record_reaped(vm_id, socket);
+    }
+
+    /// Records a confirmed exit and removes the socket path only while it still
+    /// names `socket` and refuses connections. Another process can hold the same
+    /// listener after the child exits, for example by inheriting it.
+    ///
+    /// The checks and the removal are separate system calls. Only a runtime
+    /// directory private to one manager prevents a replacement between them.
+    fn record_reaped(&mut self, vm_id: u64, socket: Option<SocketIdentity>) {
+        self.reaped.insert(vm_id);
+        let path = self.socket_path(vm_id);
+        // Check identity first, so that a replacement is never probed.
+        if socket.is_some()
+            && socket_identity(&path).ok().flatten() == socket
+            && refuses_connections(&path)
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -278,19 +420,38 @@ impl QemuBackend {
     }
 }
 
-#[cfg(unix)]
-fn is_socket_file(path: &std::path::Path) -> Result<bool, std::io::Error> {
-    use std::os::unix::fs::FileTypeExt;
+/// Identifies the socket at `path` without following symlinks. Returns `None` if
+/// the path is absent, and an error if it is not a socket.
+fn socket_identity(path: &std::path::Path) -> Result<Option<SocketIdentity>, std::io::Error> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => Ok(true),
+        Ok(metadata) if metadata.file_type().is_socket() => Ok(Some(SocketIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created: metadata.created().ok(),
+        })),
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "QMP path is not a Unix socket",
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Identifies the socket at `path` only if nothing is listening on it.
+fn refusing_socket_identity(path: &std::path::Path) -> Option<SocketIdentity> {
+    let identity = socket_identity(path).ok().flatten()?;
+    refuses_connections(path).then_some(identity)
+}
+
+/// Any other failure is inconclusive and counts as a possible listener.
+fn refuses_connections(path: &std::path::Path) -> bool {
+    matches!(
+        std::os::unix::net::UnixStream::connect(path),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+    )
 }
 
 impl crate::manager::VmBackend for QemuBackend {
@@ -299,7 +460,8 @@ impl crate::manager::VmBackend for QemuBackend {
             .configurations
             .get(&vm_id)
             .ok_or_else(|| QemuBackendError::UnknownVm { vm_id }.to_string())?;
-        validate_storage_for_launch(launch, storage).map_err(|error| error.to_string())
+        validate_storage_for_launch(launch, self.inherited_disks_for(vm_id), storage)
+            .map_err(|error| error.to_string())
     }
 
     fn validate_network(&self, vm_id: u64, networks: &[NetworkAttachment]) -> Result<(), String> {
@@ -348,7 +510,10 @@ impl crate::manager::VmBackend for QemuBackend {
         self.validate_network(vm_id, networks)?;
         self.validate_devices(vm_id, devices)?;
 
-        if self.is_running(vm_id).map_err(|error| error.to_string())? {
+        if matches!(
+            self.observe(vm_id).map_err(|error| error.to_string())?,
+            Observation::Running
+        ) {
             return Err(QemuBackendError::AlreadyRunning { vm_id }.to_string());
         }
         let launch = self
@@ -361,16 +526,22 @@ impl crate::manager::VmBackend for QemuBackend {
         let socket_text = socket
             .to_str()
             .ok_or_else(|| QemuBackendError::InvalidRuntimePath(socket.clone()).to_string())?;
-        let arguments = build_arguments_for_devices(
+        let arguments = build_arguments_for_bindings(
             launch,
             resources,
             socket_text,
-            storage,
-            networks,
-            self.vhost_user_devices_for(vm_id),
-            devices,
+            &QemuBindings {
+                storage,
+                networks,
+                vhost_user_devices: self.vhost_user_devices_for(vm_id),
+                devices,
+                inherited_disks: self.inherited_disks_for(vm_id),
+            },
         )
         .map_err(|error| QemuBackendError::Config(error).to_string())?;
+        // Checked last, so that little can change before the descriptors are used.
+        self.check_inherited_disks(vm_id)
+            .map_err(|error| error.to_string())?;
         let mut process = Command::new(&launch.executable)
             .args(arguments)
             .stdin(Stdio::null())
@@ -380,31 +551,44 @@ impl crate::manager::VmBackend for QemuBackend {
             .map_err(|error| QemuBackendError::Spawn(error.to_string()).to_string())?;
 
         let deadline = Instant::now() + Duration::from_secs(5);
+        // The path was free before the launch, so the first socket seen there
+        // while the child is alive is taken as the child's.
+        let mut created = None;
         loop {
+            let observed = socket_identity(&socket).ok().flatten();
             if let Some(status) = process
                 .try_wait()
                 .map_err(|error| QemuBackendError::Process(error.to_string()).to_string())?
             {
-                let _ = std::fs::remove_file(&socket);
+                // The child can bind its socket and exit between two polls. Its
+                // leftover refuses connections; a live replacement does not.
+                let socket = created.or_else(|| refusing_socket_identity(&socket));
+                self.record_reaped(vm_id, socket);
                 return Err(QemuBackendError::Process(format!(
                     "QEMU exited before QMP became ready with {status}"
                 ))
                 .to_string());
             }
-            if let Ok(qmp) = QmpSession::connect(&socket) {
-                self.processes.insert(
-                    vm_id,
-                    ManagedProcess {
-                        child: Some(process),
-                        qmp,
-                    },
-                );
-                return Ok(());
+            created = created.or(observed);
+            if created.is_some() {
+                if let Ok(qmp) = QmpSession::connect(&socket) {
+                    self.processes.insert(
+                        vm_id,
+                        ManagedProcess {
+                            child: Some(process),
+                            qmp,
+                            socket: created,
+                        },
+                    );
+                    return Ok(());
+                }
             }
             if Instant::now() >= deadline {
                 let _ = process.kill();
-                let _ = process.wait();
-                let _ = std::fs::remove_file(&socket);
+                process
+                    .wait()
+                    .map_err(|error| QemuBackendError::Process(error.to_string()).to_string())?;
+                self.record_reaped(vm_id, created);
                 return Err(QemuBackendError::Qmp("QMP did not become ready".into()).to_string());
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -412,6 +596,9 @@ impl crate::manager::VmBackend for QemuBackend {
     }
 
     /// Requests ACPI shutdown, then escalates to QMP quit after the configured grace period.
+    ///
+    /// Only an owned process can be confirmed as stopped. A reattached process
+    /// receives the same requests, but this always returns an error for it.
     fn stop(&mut self, vm_id: u64) -> Result<(), String> {
         use std::time::{Duration, Instant};
 
@@ -431,9 +618,8 @@ impl crate::manager::VmBackend for QemuBackend {
                 .processes
                 .get_mut(&vm_id)
                 .expect("process remains registered during stop");
-            if process_exited(managed).map_err(|error| error.to_string())? {
-                self.processes.remove(&vm_id);
-                let _ = std::fs::remove_file(&socket);
+            if process_exited(managed, vm_id, &socket).map_err(|error| error.to_string())? {
+                self.forget_reaped(vm_id);
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -450,9 +636,8 @@ impl crate::manager::VmBackend for QemuBackend {
                 .processes
                 .get_mut(&vm_id)
                 .expect("process remains registered during stop");
-            if process_exited(managed).map_err(|error| error.to_string())? {
-                self.processes.remove(&vm_id);
-                let _ = std::fs::remove_file(socket);
+            if process_exited(managed, vm_id, &socket).map_err(|error| error.to_string())? {
+                self.forget_reaped(vm_id);
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -466,6 +651,9 @@ impl crate::manager::VmBackend for QemuBackend {
     }
 
     /// Sends QMP `quit` immediately, then kills an owned process if it does not exit.
+    ///
+    /// A reattached process receives `quit`, but this always returns an error for
+    /// it because its exit cannot be confirmed.
     fn stop_immediately(&mut self, vm_id: u64) -> Result<(), String> {
         use std::time::{Duration, Instant};
 
@@ -481,8 +669,7 @@ impl crate::manager::VmBackend for QemuBackend {
                 child.wait().map_err(|wait_error| {
                     QemuBackendError::Process(wait_error.to_string()).to_string()
                 })?;
-                self.processes.remove(&vm_id);
-                let _ = std::fs::remove_file(socket);
+                self.forget_reaped(vm_id);
                 return Ok(());
             }
             return Err(QemuBackendError::Qmp(error.to_string()).to_string());
@@ -491,9 +678,8 @@ impl crate::manager::VmBackend for QemuBackend {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
             let managed = self.processes.get_mut(&vm_id).unwrap();
-            if process_exited(managed).map_err(|error| error.to_string())? {
-                self.processes.remove(&vm_id);
-                let _ = std::fs::remove_file(&socket);
+            if process_exited(managed, vm_id, &socket).map_err(|error| error.to_string())? {
+                self.forget_reaped(vm_id);
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -503,12 +689,11 @@ impl crate::manager::VmBackend for QemuBackend {
                     child.wait().map_err(|error| {
                         QemuBackendError::Process(error.to_string()).to_string()
                     })?;
-                    self.processes.remove(&vm_id);
-                    let _ = std::fs::remove_file(&socket);
+                    self.forget_reaped(vm_id);
                     return Ok(());
                 }
                 return Err(QemuBackendError::Process(
-                    "detached QEMU process did not exit after immediate QMP quit".into(),
+                    "detached QEMU process still answers QMP after immediate quit".into(),
                 )
                 .to_string());
             }
@@ -521,19 +706,32 @@ impl crate::manager::VmBackend for QemuBackend {
     }
 }
 
-fn process_exited(process: &mut ManagedProcess) -> Result<bool, QemuBackendError> {
+/// Returns `true` only for an owned child that was reaped. A detached process is
+/// either reachable or an error, never exited.
+fn process_exited(
+    process: &mut ManagedProcess,
+    vm_id: u64,
+    socket: &std::path::Path,
+) -> Result<bool, QemuBackendError> {
     if let Some(child) = process.child.as_mut() {
-        child
+        return child
             .try_wait()
             .map(|status| status.is_some())
-            .map_err(|error| QemuBackendError::Process(error.to_string()))
-    } else {
-        match process.qmp.execute("query-version") {
-            Ok(()) => Ok(false),
-            Err(error) if error.is_disconnect() => Ok(true),
-            Err(error) => Err(QemuBackendError::Qmp(error.to_string())),
-        }
+            .map_err(|error| QemuBackendError::Process(error.to_string()));
     }
+    match process.qmp.execute("query-version") {
+        Ok(()) => {}
+        // Any reconnect failure is inconclusive: an exiting process can refuse
+        // the connection or reset it, and so can a live one.
+        Err(error) if error.is_disconnect() => {
+            let identity = socket_identity(socket).ok().flatten();
+            process.qmp = QmpSession::connect(socket)
+                .map_err(|_| QemuBackendError::LivenessUnknown { vm_id })?;
+            process.socket = identity;
+        }
+        Err(error) => return Err(QemuBackendError::Qmp(error.to_string())),
+    }
+    Ok(false)
 }
 
 impl std::fmt::Display for QemuBackendError {
@@ -543,3 +741,275 @@ impl std::fmt::Display for QemuBackendError {
 }
 
 impl std::error::Error for QemuBackendError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        manager::VmBackend,
+        qemu::{DiskFormat, QemuAccelerator, QemuDiskConfig},
+        storage::{StorageAccess, StorageRole},
+    };
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::{UnixListener, UnixStream},
+        path::Path,
+        process::Command,
+        time::Duration,
+    };
+
+    const VM: u64 = 1;
+
+    fn shell(script: &str, argument: &str) {
+        let status = Command::new("sh")
+            .args(["-c", script, "sh", argument])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script}");
+    }
+
+    /// Starts a VM whose child only sleeps. `serve` receives the listener bound
+    /// at the VM's QMP path while that child is alive, the path, and the child PID.
+    fn start_with_peer(
+        name: &str,
+        serve: impl FnOnce(UnixListener, &Path, &str) + Send + 'static,
+    ) -> (QemuBackend, PathBuf, Result<(), String>) {
+        let runtime = std::env::temp_dir().join(format!("fole-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        let executable = runtime.join("fake-qemu");
+        // Written by another process, so no parallel test can inherit a writable
+        // descriptor and make the launch fail with ETXTBSY.
+        shell(
+            r#"printf '%s\n' '#!/bin/sh' 'echo $$ > "$0.tmp"' 'mv "$0.tmp" "$0.pid"' 'exec sleep 30' > "$1" && chmod +x "$1""#,
+            executable.to_str().unwrap(),
+        );
+        let mut backend = QemuBackend::new(runtime.clone());
+        backend
+            .configure_vm(
+                VM,
+                QemuLaunchConfig {
+                    executable,
+                    machine: "q35".into(),
+                    cpu: "max".into(),
+                    accelerator: QemuAccelerator::Tcg,
+                    disks: vec![QemuDiskConfig {
+                        id: "disk0".into(),
+                        image: PathBuf::from("/tmp/guest.raw"),
+                        format: DiskFormat::Raw,
+                        read_only: false,
+                    }],
+                    networks: vec![],
+                },
+            )
+            .unwrap();
+        let socket = backend.socket_path(VM);
+        let pid_file = runtime.join("fake-qemu.pid");
+        let peer = std::thread::spawn(move || {
+            while !pid_file.exists() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let pid = std::fs::read_to_string(pid_file).unwrap();
+            serve(UnixListener::bind(&socket).unwrap(), &socket, pid.trim());
+        });
+        let started = backend.start(
+            VM,
+            VmConfig {
+                vcpus: 1,
+                memory_mib: 64,
+            },
+            IsolationProfile::Standard,
+            &[StorageAttachment {
+                volume_id: 1,
+                device_id: "disk0".into(),
+                role: StorageRole::Boot,
+                access: StorageAccess::ReadWrite,
+            }],
+            &[],
+            &[],
+        );
+        peer.join().unwrap();
+        (backend, runtime, started)
+    }
+
+    /// Starts a VM over a working QMP session, then kills and reaps its child
+    /// without letting the backend clean up. Nothing listens on its socket.
+    fn reaped_vm(name: &str) -> (QemuBackend, PathBuf, PathBuf) {
+        let vm = reaped_vm_with_listener(name, drop);
+        wait_until_refusing(&vm.2);
+        vm
+    }
+
+    /// Like `reaped_vm`, but hands over the listener behind the VM's socket.
+    fn reaped_vm_with_listener(
+        name: &str,
+        hand_over: impl FnOnce(UnixListener) + Send + 'static,
+    ) -> (QemuBackend, PathBuf, PathBuf) {
+        let (mut backend, runtime, started) = start_with_peer(name, |listener, _, _| {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"{\"QMP\": {}}\r\n").unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let id = request
+                .rsplit_once("\"id\":\"")
+                .and_then(|(_, rest)| rest.split('"').next())
+                .unwrap();
+            write!(stream, "{{\"return\": {{}}, \"id\": \"{id}\"}}\r\n").unwrap();
+            hand_over(listener);
+        });
+        started.unwrap();
+        let child = backend.processes.get_mut(&VM).unwrap().child.as_mut();
+        let child = child.expect("the backend owns the child");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let socket = backend.socket_path(VM);
+        assert!(socket.exists(), "a killed process leaves its socket");
+        (backend, runtime, socket)
+    }
+
+    /// A child forked by a parallel test can hold a dropped listener until it execs.
+    fn wait_until_refusing(socket: &Path) {
+        while UnixStream::connect(socket).is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn replace_socket(socket: &Path) -> UnixListener {
+        std::fs::remove_file(socket).unwrap();
+        UnixListener::bind(socket).unwrap()
+    }
+
+    fn assert_reachable(socket: &Path, listener: &UnixListener) {
+        assert!(socket.exists(), "the replacement path was deleted");
+        let mut client = UnixStream::connect(socket).unwrap();
+        client.write_all(b"ping\n").unwrap();
+        let mut received = String::new();
+        BufReader::new(listener.accept().unwrap().0)
+            .read_line(&mut received)
+            .unwrap();
+        assert_eq!(received, "ping\n");
+    }
+
+    #[test]
+    fn forget_reaped_keeps_a_replacement_socket() {
+        let (mut backend, runtime, socket) = reaped_vm("forget-replaced");
+        let replacement = replace_socket(&socket);
+
+        backend.forget_reaped(VM);
+
+        assert_reachable(&socket, &replacement);
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn forget_reaped_keeps_its_own_socket_while_another_process_listens() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (mut backend, runtime, socket) =
+            reaped_vm_with_listener("forget-inherited", move |listener| {
+                // The holder inherits the listener as stdin; this process keeps no copy.
+                let holder = Command::new("sleep")
+                    .arg("30")
+                    .stdin(std::os::fd::OwnedFd::from(listener))
+                    .spawn();
+                sender.send(holder.unwrap()).unwrap();
+            });
+        let mut holder = receiver.recv().unwrap();
+        let recorded = backend.processes[&VM].socket;
+        assert!(recorded.is_some());
+
+        backend.forget_reaped(VM);
+
+        let identity = socket_identity(&socket).unwrap();
+        let connected = UnixStream::connect(&socket);
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert_eq!(identity, recorded, "the live listener's path was deleted");
+        connected.expect("the inherited listener must stay reachable");
+        // Only the holder kept the socket alive.
+        wait_until_refusing(&socket);
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn exit_check_after_reaping_keeps_a_replacement_socket() {
+        let (mut backend, runtime, socket) = reaped_vm("exit-check-replaced");
+        let replacement = replace_socket(&socket);
+
+        assert_eq!(backend.is_running(VM), Ok(false), "the child was reaped");
+
+        assert_reachable(&socket, &replacement);
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn failed_start_keeps_a_replacement_socket() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (_, runtime, started) =
+            start_with_peer("start-replaced", move |listener, path, pid| {
+                // The backend is waiting for a greeting, so it has seen this socket.
+                let (stream, _) = listener.accept().unwrap();
+                shell(r#"kill -9 "$1""#, pid);
+                sender.send(replace_socket(path)).unwrap();
+                drop(stream);
+            });
+
+        assert!(started.unwrap_err().contains("exited before QMP"));
+        let socket = runtime.join(format!("vm-{VM}")).join("qmp.sock");
+        assert_reachable(&socket, &receiver.recv().unwrap());
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn forget_reaped_keeps_a_non_socket_replacement() {
+        let (mut backend, runtime, socket) = reaped_vm("forget-file");
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::write(&socket, b"keep").unwrap();
+
+        backend.forget_reaped(VM);
+
+        assert_eq!(std::fs::read(&socket).unwrap(), b"keep");
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn forget_reaped_keeps_a_replacement_that_reuses_the_inode_number() {
+        let (mut backend, runtime, socket) = reaped_vm("forget-inode-reuse");
+        // Inode reuse cannot be forced portably, so age the recorded identity.
+        let process = backend.processes.get_mut(&VM).unwrap();
+        process.socket.as_mut().unwrap().created = Some(std::time::UNIX_EPOCH);
+
+        backend.forget_reaped(VM);
+
+        assert!(socket.exists(), "a newer socket is not the recorded one");
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn only_a_refusing_socket_is_treated_as_left_by_an_unobserved_child() {
+        let runtime = std::env::temp_dir().join(format!("fole-refusing-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        let socket = runtime.join("qmp.sock");
+        assert_eq!(refusing_socket_identity(&socket), None, "missing");
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert_eq!(refusing_socket_identity(&socket), None, "live");
+
+        drop(listener);
+        wait_until_refusing(&socket);
+        let identity = socket_identity(&socket).unwrap();
+        assert!(identity.is_some());
+        assert_eq!(refusing_socket_identity(&socket), identity, "refusing");
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
+    fn forget_reaped_removes_its_own_socket() {
+        let (mut backend, runtime, socket) = reaped_vm("forget-own");
+
+        backend.forget_reaped(VM);
+
+        assert!(!socket.exists(), "a confirmed exit removes its own socket");
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+}

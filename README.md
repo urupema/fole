@@ -46,7 +46,13 @@ checks the QMP handshake, and starts headless guests. Normal stop first sends
 ACPI powerdown, waits for the configured grace period, then escalates to QMP
 quit. Immediate stop sends QMP `quit` without that grace period and kills an
 owned child if it remains alive after one second. A detached QEMU process that
-ignores QMP cannot be force-killed by this library. The manager can reconcile
+ignores QMP cannot be force-killed by this library. After a manager restart, the
+backend can reattach to a live QEMU and send it stop requests, but it cannot
+confirm that the process exited: a lost QMP session or a closed or missing
+socket is reported as `LivenessUnknown`. The VM then stays `Stopping` with its
+resources reserved, and the library has no way to resolve that state yet. See
+[the architecture notes](docs/architecture.md) before relying on restarts. For
+processes it started itself, the manager can reconcile
 backend process exits, release reservations, and mark unexpected exits as
 failed. QEMU launch configuration supports multiple block devices and network
 interfaces, with TCG or KVM acceleration.
@@ -73,6 +79,31 @@ launch, adapters verify that their configured devices match the manager's
 attachment metadata. The QEMU adapter enforces the declared read-only mode and
 uses the boot role to select the guest boot device. Fole does not create or
 manage volume contents, snapshots, encryption keys, or host storage policy.
+
+On Linux, a QEMU disk can also be an open descriptor that the manager process
+inherited from its launcher. Describe each one with a `QemuInheritedDiskConfig`
+and register the list with `QemuBackend::set_inherited_disks`. The volume ID,
+device ID, role, and access must equal one persisted attachment.
+
+- The launcher must pass each descriptor as number 3 or higher, not
+  close-on-exec, and open with exactly the configured access mode. Fole checks
+  this at each start and never changes, duplicates, or closes a descriptor.
+- Contents are always raw. Set `kind` to `BlockDevice` or `RegularFile`.
+- Keep descriptors open until the start returns, and supply open ones again
+  before the next start.
+- A start is refused while another configured VM's listed descriptor is open and
+  inheritable, because QEMU would receive that one too.
+- Every start, including that of a VM without inherited disks, is also refused
+  while the process holds any other descriptor from 3 up without close-on-exec.
+  Where descriptors cannot be checked, which needs Linux with `/proc`, no VM
+  starts.
+- These checks and the launch are separate steps. No other thread may open an
+  inheritable descriptor or change descriptor flags during a start.
+
+This is a data path only. It provides no confidentiality: the host, QEMU, and any
+other process holding the descriptor can access the disk contents. Fole does not
+parse launcher environment variables. The consumer maps them to this type.
+
 Network attachments similarly record consumer-owned network IDs and stable
 guest interface IDs. The same network may be attached to more than one guest
 interface. The QEMU adapter verifies that the configured interface and network
@@ -181,6 +212,10 @@ KVM integration runs when `/dev/kvm` is accessible. The vhost-user tests also ne
 ```sh
 FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked
 ```
+
+With either `FOLE_QEMU_BINARY` or `FOLE_QEMU_FORK_BINARY` set, an x86 guest also
+boots from a read-only inherited descriptor and writes through a writable one,
+using temporary regular files.
 
 The QEMU fork test-device integration can be run separately.
 

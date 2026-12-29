@@ -17,7 +17,8 @@ suite and real QEMU lifecycle tests now pass. Durable state uses the
 `ManagerStore` contract and a versioned atomic file store. Manager startup
 checks persisted active states against backend liveness before restoring
 reservations. A real QEMU integration test drops and recreates the manager,
-reattaches over QMP, and then stops the VM. The QEMU adapter selects TCG or KVM
+reattaches over QMP, and requests a stop, which stays unconfirmed because the
+process is detached. The QEMU adapter selects TCG or KVM
 explicitly. Local integration tests passed with both accelerators.
 
 Run from the repository root:
@@ -433,3 +434,207 @@ timings were read from the code, not measured.
 
 Next: a durable lease source and stale-response policy, and durable credential
 invalidation. Phase 4 remains in progress.
+
+## Previous slice — a detached QEMU exit is never assumed
+
+Defect: for a QEMU process without a `Child` handle, the adapter treated a QMP
+disconnect as an exit. The first version of this slice reconnected, but still
+accepted a refused or missing socket as an exit. Neither is proof. The manager
+could release resources and allow a second start on the same disks.
+
+RED: `FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked --offline
+--test qemu_backend_contract` failed four tests. `is_running` returned
+`Ok(false)` for refused and missing sockets, and both the scripted and the real
+QEMU detached stops returned success.
+
+GREEN: `Ok(false)` and a confirmed stop now require that this backend reaped its
+own child. Otherwise the result is `QemuBackendError::LivenessUnknown`, and the
+socket is left in place. Owned children and live reconnects behave as before.
+
+A stress run then failed 10 of 60 times: a reconnect was reset instead of
+refused, which returned a generic `Qmp` error. Any failed reconnect to a recorded
+process now returns `LivenessUnknown`.
+
+Files: `src/qemu/backend.rs`, `src/manager.rs` (documentation only),
+`tests/qemu_backend_contract.rs`, `docs/architecture.md`, `README.md`, `.aicp`,
+and this record.
+
+Behavior changes: `is_running` returns `LivenessUnknown` instead of `Ok(false)`
+for a VM that this backend never started. `start` no longer removes a stale
+socket.
+
+Limit: a detached stop is currently unrecoverable inside the library, even when
+QEMU shut down normally. The VM stays `Stopping` with its resources reserved. If
+an active VM's process is unreachable at restart, `with_store` fails for the
+whole store. `docs/architecture.md` phase 4 has the details. Nothing here
+establishes GPU, DMA, or memory quiescence.
+
+Next: persist a process identity that is safe against PID reuse, so that a
+detached exit can be proven. Phase 8 remains in progress.
+
+## Previous slice — QMP socket removal checks identity
+
+Defect: after reaping its own child, `QemuBackend::forget_reaped` unlinked the QMP
+path unconditionally. If a live socket had replaced the child's, it became
+unreachable.
+
+Contract: the backend records the device, inode, and creation time (where
+available) of the socket it connects to, on start, attach, and reconnect. It
+removes the path only while it is still a socket with that identity. Detached
+liveness semantics are unchanged.
+
+RED: `cargo test --locked --offline --lib backend` failed four of five new tests:
+the replacement was deleted by `forget_reaped`, by `is_running` after an explicit
+reap, and after a failed start, and so was a regular file at the path. The fifth
+test guards removal of the backend's own socket and already passed.
+
+GREEN: the identity check passed those tests, but then
+`failed_real_qemu_launch_does_not_leave_a_blocking_socket` failed. Real QEMU binds
+its socket, rejects a bad disk path, and exits before the backend sees the socket.
+The leftover would have made every retry return `LivenessUnknown`. A failed start
+that never observed a socket now removes one only if it refuses connections.
+The inode-reuse test was added after the identity check, so it has no RED; it
+fails when creation time is ignored.
+
+Files: `src/qemu/backend.rs` (including unit tests),
+`tests/qemu_backend_contract.rs`, `docs/architecture.md`, `.aicp`, and this record.
+
+The full suite with system QEMU and the urupema-virt `forja-runtime-check` build
+(`FOLE_QEMU_BINARY` and `FOLE_QEMU_FORK_BINARY`) passed 245 tests. The backend
+unit tests and QEMU backend suite then passed 60 repeated runs. Also passed
+`cargo fmt --check`, `cargo check --locked --offline --all-targets`,
+`cargo clippy --locked --offline --all-targets -- -D warnings`,
+`cargo doc --locked --offline --no-deps`,
+`cargo package --locked --offline --allow-dirty`, `git diff --check`, and a local
+AICP checker.
+
+### Review correction — a matching socket can still have a listener
+
+Defect: identity alone does not show that nobody is listening. Another process, for
+example one that inherited the listener, can still accept connections on the
+recorded inode after the child is reaped. `record_reaped` unlinked that path.
+
+RED: `cargo test --locked --offline --lib backend` failed only the new
+`forget_reaped_keeps_its_own_socket_while_another_process_listens`, because the path
+was gone. In that test a separate process is the only holder of the listener.
+
+GREEN: a matching socket is now removed only if it also refuses connections. The
+first attempt probed before comparing identity, which sent a stray connection to
+replacement sockets and failed three existing tests. Identity is now compared first.
+
+The full suite, with both QEMU variables set as above, passed 246 tests. The
+library unit tests and QEMU backend suite then passed 60 repeated runs. The fmt,
+check, clippy, doc, package, and `git diff --check` gates listed above passed again.
+The local AICP checker was not rerun; manifest references were checked with a
+one-off script.
+
+Limit: the identity check, the connection probe, and the unlink are not atomic, so
+the runtime directory must stay private to one manager. A socket kept because
+something still listens blocks a new `start` of that VM while it exists. The probe
+is a blocking connect, so a listener that never accepts and has a full backlog could
+stall cleanup; the existing QMP connect has the same limit. On filesystems without creation times, a replacement that
+reuses the inode number cannot be told apart.
+
+Next: unchanged. Persist a process identity that is safe against PID reuse.
+
+## Current slice — inherited disk descriptors
+
+Contract: `QemuInheritedDiskConfig` binds an inherited descriptor number to a volume
+ID, device ID, role, access mode, and storage kind. With the path disks, it must
+match the persisted attachments one-to-one. The field set follows the attachment map
+that `urupema-disk-attach` writes (urupema-os commit `fd511a2f9f`). Fole neither
+names nor parses that map.
+
+New API: `QemuInheritedDiskConfig`, `QemuInheritedDiskKind`, `QemuBindings`,
+`build_arguments_for_bindings`, `verify_inherited_disks`, and
+`QemuBackend::set_inherited_disks`. Existing functions and struct fields are
+unchanged. `QemuConfigError` and `QemuBackendError` gained variants, so a consumer
+that matches them exhaustively must add arms.
+
+RED: against a compiling stub, 14 of 16 tests in
+`tests/qemu_inherited_disk_contract.rs` failed. The two that passed were a guard that
+valid descriptors keep their flags, and a node-name length test that was vacuous
+until it also required four nodes.
+
+GREEN: all 16 pass. With QEMU 11.1.4 and the urupema-virt `forja-runtime-check`
+build, a boot sector on a read-only descriptor fails to write its own disk, then
+writes a second disk through a writable descriptor. The test re-executes itself
+through `sh` redirections, so descriptors really are inherited. 40 repeated runs
+passed. Removing the protocol node's read-only option, the close-on-exec check, the
+shared-target check, the cross-VM check, or the boot index each failed a test.
+
+The full suite with both QEMU variables set passed 262 tests. Also passed the fmt,
+check, clippy, doc, and package gates listed at the top, and `git diff --check`.
+
+Decisions:
+
+- `kind` is an addition to the launcher's fields. QEMU's `file` driver refuses block
+  devices and `host_device` refuses regular files.
+- A writable descriptor is refused for a read-only disk. QEMU does the same.
+- Inherited device IDs must start with a letter, which QEMU requires. The launcher
+  and `StorageAttachment` also allow a leading digit or punctuation, so such an ID is
+  rejected with `InvalidDeviceId`.
+- A start is refused while another VM's listed descriptor would be inherited.
+
+Limits: a data path only, with no confidentiality. No real block device was tested.
+Unlisted inheritable descriptors are rejected for every VM, as described below. `docs/architecture.md` phase 6 has the full list.
+
+Files: `src/qemu/inherited_disk.rs`, `src/qemu/mod.rs`, `src/qemu/backend.rs`,
+`tests/qemu_inherited_disk_contract.rs`, `README.md`, `docs/architecture.md`,
+`.aicp`, and this record.
+
+### Follow-up — unlisted inheritable descriptors
+
+Contract: a VM with inherited disks is not started while this process holds any
+other descriptor from 3 up without close-on-exec. `verify_inherited_disks` lists
+`/proc/self/fd` after the existing checks and returns the new
+`QemuConfigError::UnexpectedInheritedFd`. Descriptors 0 to 2 are exempt because
+`QemuBackend` redirects them. An unreadable list or an entry that is not a number
+returns `InheritedDisksUnsupported`. No descriptor is changed.
+
+RED: with only the error variant added, the unlisted-descriptor tests for
+`verify_inherited_disks` and for `start` failed. The listing unit test failed against
+a stub. The close-on-exec acceptance test and the cross-VM error test are guards and
+passed at once. The second then failed when the scan was added, because the scan hid
+`InheritedDiskExposed`; the backend now runs the cross-VM check first.
+
+GREEN: the full suite with system QEMU 11.1.4 and the urupema-virt
+`forja-runtime-check` build passed 267 tests. Removing the scan, or its
+close-on-exec, listed-descriptor, or standard-stream exemption, each failed a test.
+40 repeated runs of the inherited-disk tests passed. Also passed the fmt, check,
+clippy, doc, and package gates listed at the top, and `git diff --check`.
+
+This follow-up let an empty disk list skip the scan. The correction below removed
+that exception.
+
+Residual race: the listing is not atomic, and it is separate from `Command::spawn`.
+Another thread can open an inheritable descriptor, clear close-on-exec, or replace a
+listed descriptor in between, and QEMU then receives the result undetected. No other
+thread may do so during a start.
+
+### Correction — VMs without inherited disks
+
+Contract: every QEMU launch is refused while this process holds an inheritable
+descriptor from 3 up that is not in that VM's list, including when the list is empty.
+Descriptors 0 to 2 stay exempt. Unlisted close-on-exec descriptors are accepted, and
+no descriptor is changed.
+
+RED: with production code unchanged, 2 of 24 tests in
+`tests/qemu_inherited_disk_contract.rs` failed. `verify_inherited_disks(&[])` returned
+`Ok(())` with descriptor 7 inheritable, and a VM without disks ran its executable.
+The close-on-exec test for an empty list is a guard and passed at once.
+
+GREEN: removing the empty-list return made all 24 pass. The full suite with system
+QEMU 11.1.4 and the urupema-virt `forja-runtime-check` build passed 271 tests.
+
+Test changes: the assertion that an empty list passes was removed. The second half of
+`start_refuses_to_leak_another_vms_descriptors` launched a VM without disks while
+other descriptors leaked, so it is now
+`start_ignores_another_vms_closed_descriptors`, with only descriptors 0 to 2 inherited.
+
+Behavior change: path-only and diskless VMs no longer start when the launcher leaks an
+inheritable descriptor, or where descriptors cannot be checked (`/proc` missing,
+non-Linux Unix, or an unsupported architecture). Reattachment is unaffected.
+
+Next: test with a real block device under the launcher. The detached-exit work in the
+previous slice is unchanged.

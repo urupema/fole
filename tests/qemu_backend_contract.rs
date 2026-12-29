@@ -688,7 +688,7 @@ fn qemu_backend_reconnects_to_a_vm_after_manager_restart() {
     first_manager.start(71).unwrap();
     drop(first_manager);
 
-    let mut second_backend = fole::qemu::QemuBackend::new(runtime)
+    let mut second_backend = fole::qemu::QemuBackend::new(runtime.clone())
         .with_shutdown_timeout(std::time::Duration::from_millis(100));
     second_backend.configure_vm(71, launch).unwrap();
     let mut second_manager = fole::manager::HypervisorManager::with_store(
@@ -697,19 +697,42 @@ fn qemu_backend_reconnects_to_a_vm_after_manager_restart() {
             vcpus: 2,
             memory_mib: 256,
         }),
-        Box::new(fole::file_store::FileManagerStore::new(state_path)),
+        Box::new(fole::file_store::FileManagerStore::new(state_path.clone())),
     )
     .unwrap();
     assert_eq!(
         second_manager.state(71),
         Some(fole::lifecycle::VmState::Running)
     );
-    second_manager.stop(71).unwrap();
+    assert!(
+        second_manager.stop(71).is_err(),
+        "a detached process exit has no positive evidence"
+    );
     assert_eq!(
         second_manager.state(71),
-        Some(fole::lifecycle::VmState::Stopped)
+        Some(fole::lifecycle::VmState::Stopping)
+    );
+    assert!(second_manager.reconcile(71).is_err());
+    assert_eq!(
+        second_manager.state(71),
+        Some(fole::lifecycle::VmState::Stopping)
     );
     drop(second_manager);
+
+    let saved_state = std::fs::read(&state_path).unwrap();
+    assert!(
+        fole::manager::HypervisorManager::with_store(
+            fole::qemu::QemuBackend::new(runtime),
+            fole::reservation::ResourceLedger::new(VmConfig {
+                vcpus: 2,
+                memory_mib: 256,
+            }),
+            Box::new(fole::file_store::FileManagerStore::new(state_path.clone())),
+        )
+        .is_err(),
+        "recovery must not record an unconfirmed exit"
+    );
+    assert_eq!(std::fs::read(&state_path).unwrap(), saved_state);
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -918,4 +941,260 @@ fn qemu_network_binding_requires_matching_consumer_network_and_device_ids() {
         ),
         Err(fole::qemu::QemuConfigError::NetworkDeviceMismatch)
     ));
+}
+
+#[cfg(unix)]
+enum PeerAction {
+    Reply,
+    HangUp,
+    ReplyThenExit,
+}
+
+/// Serves scripted QMP sessions on the VM socket. The path keeps listening after
+/// a hang-up, like a live QEMU, until `ReplyThenExit` closes the listener. The
+/// listener closes before the reply, so the client cannot race a reconnect.
+#[cfg(unix)]
+fn scripted_qmp_peer(
+    name: &str,
+    vm_id: u64,
+    mut respond: impl FnMut(usize, &str) -> PeerAction + Send + 'static,
+) -> (PathBuf, PathBuf) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let runtime = std::env::temp_dir().join(format!("fole-{name}-{}", std::process::id()));
+    let directory = runtime.join(format!("vm-{vm_id}"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let socket = directory.join("qmp.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for session in 0.. {
+            let (mut stream, _) = listener.accept().unwrap();
+            if stream.write_all(b"{\"QMP\": {}}\r\n").is_err() {
+                continue;
+            }
+            for request in BufReader::new(stream.try_clone().unwrap()).lines() {
+                let Ok(request) = request else { break };
+                let action = if request.contains("qmp_capabilities") {
+                    PeerAction::Reply
+                } else {
+                    respond(session, &request)
+                };
+                if matches!(action, PeerAction::HangUp) {
+                    break;
+                }
+                let id = request
+                    .rsplit_once("\"id\":\"")
+                    .and_then(|(_, rest)| rest.split('"').next())
+                    .unwrap();
+                let reply = format!("{{\"return\": {{}}, \"id\": \"{id}\"}}\r\n");
+                if matches!(action, PeerAction::ReplyThenExit) {
+                    drop(listener);
+                    let _ = stream.write_all(reply.as_bytes());
+                    return;
+                }
+                if stream.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (runtime, socket)
+}
+
+#[cfg(unix)]
+fn assert_liveness_unknown(backend: &mut fole::qemu::QemuBackend, vm_id: u64) {
+    use fole::manager::VmBackend;
+
+    let unknown = fole::qemu::QemuBackendError::LivenessUnknown { vm_id };
+    assert_eq!(backend.is_running(vm_id), Err(unknown.clone()));
+    assert_eq!(backend.check_running(vm_id), Err(unknown.to_string()));
+    assert_eq!(backend.stop(vm_id), Err(unknown.to_string()));
+    assert_eq!(backend.stop_immediately(vm_id), Err(unknown.to_string()));
+}
+
+#[cfg(unix)]
+fn start_minimal_vm(
+    backend: &mut fole::qemu::QemuBackend,
+    vm_id: u64,
+    executable: &str,
+) -> Result<(), String> {
+    backend
+        .configure_vm(
+            vm_id,
+            QemuLaunchConfig {
+                executable: PathBuf::from(executable),
+                machine: "q35".into(),
+                cpu: "max".into(),
+                accelerator: QemuAccelerator::Tcg,
+                disks: vec![QemuDiskConfig {
+                    id: "disk0".into(),
+                    image: PathBuf::from("/tmp/guest.raw"),
+                    format: DiskFormat::Raw,
+                    read_only: false,
+                }],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+    fole::manager::VmBackend::start(
+        backend,
+        vm_id,
+        VmConfig {
+            vcpus: 1,
+            memory_mib: 64,
+        },
+        IsolationProfile::Standard,
+        &[storage_attachment(
+            1,
+            "disk0",
+            StorageRole::Boot,
+            StorageAccess::ReadWrite,
+        )],
+        &[],
+        &[],
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn reattached_vm_stays_running_when_only_its_qmp_session_is_lost() {
+    let (runtime, socket) = scripted_qmp_peer("qmp-session-lost", 74, |session, _| {
+        if session == 0 {
+            PeerAction::HangUp
+        } else {
+            PeerAction::Reply
+        }
+    });
+    let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+
+    assert_eq!(backend.is_running(74), Ok(true), "reattach");
+    assert_eq!(backend.is_running(74), Ok(true), "session lost");
+    assert_eq!(backend.is_running(74), Ok(true), "session replaced");
+    assert!(socket.exists(), "the live VM must stay reachable");
+    std::fs::remove_dir_all(runtime).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn immediate_stop_is_not_confirmed_by_a_lost_qmp_session() {
+    let (runtime, socket) = scripted_qmp_peer("qmp-stop-unconfirmed", 75, |_, request| {
+        if request.contains("\"quit\"") {
+            PeerAction::Reply
+        } else {
+            PeerAction::HangUp
+        }
+    });
+    let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+
+    assert!(fole::manager::VmBackend::stop_immediately(&mut backend, 75).is_err());
+    assert!(socket.exists(), "the live VM must stay reachable");
+    std::fs::remove_dir_all(runtime).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_stop_is_not_confirmed_when_the_qmp_socket_closes() {
+    use fole::manager::VmBackend;
+
+    let unknown = |vm_id| Err(fole::qemu::QemuBackendError::LivenessUnknown { vm_id }.to_string());
+    for (vm_id, name, last_command) in [
+        (76, "qmp-closed-by-quit", "\"quit\""),
+        (77, "qmp-closed-by-powerdown", "\"system_powerdown\""),
+    ] {
+        let (runtime, socket) = scripted_qmp_peer(name, vm_id, move |_, request| {
+            if request.contains(last_command) {
+                PeerAction::ReplyThenExit
+            } else {
+                PeerAction::Reply
+            }
+        });
+        let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+
+        let stopped = if last_command.contains("quit") {
+            backend.stop_immediately(vm_id)
+        } else {
+            backend.stop(vm_id)
+        };
+        assert_eq!(stopped, unknown(vm_id), "{name}");
+        assert_liveness_unknown(&mut backend, vm_id);
+        assert!(socket.exists(), "unconfirmed exits keep their socket");
+
+        std::fs::remove_file(&socket).unwrap();
+        assert_liveness_unknown(&mut backend, vm_id);
+        assert_eq!(
+            start_minimal_vm(&mut backend, vm_id, "/fole-test/must-not-launch"),
+            unknown(vm_id)
+        );
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn new_backend_does_not_treat_a_refused_socket_as_an_exit() {
+    let runtime = std::env::temp_dir().join(format!("fole-qmp-refused-{}", std::process::id()));
+    let socket = runtime.join("vm-78").join("qmp.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    // A child forked by a parallel test can hold the listener until it execs.
+    while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+
+    assert_liveness_unknown(&mut backend, 78);
+    assert_eq!(
+        start_minimal_vm(&mut backend, 78, "/fole-test/must-not-launch"),
+        Err(fole::qemu::QemuBackendError::LivenessUnknown { vm_id: 78 }.to_string())
+    );
+    assert!(socket.exists(), "unconfirmed exits keep their socket");
+    std::fs::remove_dir_all(runtime).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn new_backend_does_not_treat_a_missing_socket_as_an_exit() {
+    let runtime = std::env::temp_dir().join(format!("fole-qmp-missing-{}", std::process::id()));
+    let mut backend = fole::qemu::QemuBackend::new(runtime);
+
+    assert_liveness_unknown(&mut backend, 79);
+}
+
+#[cfg(unix)]
+#[test]
+fn reaped_child_is_a_confirmed_exit() {
+    use fole::manager::VmBackend;
+
+    let runtime = std::env::temp_dir().join(format!("fole-qmp-reaped-{}", std::process::id()));
+    let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+
+    // `false` exits at once, so the backend reaps its own child.
+    let error = start_minimal_vm(&mut backend, 80, "false").unwrap_err();
+    assert!(error.contains("exited before QMP"), "{error}");
+    assert_eq!(backend.is_running(80), Ok(false));
+    assert_eq!(backend.stop(80), Ok(()));
+    assert_eq!(backend.stop_immediately(80), Ok(()));
+    std::fs::remove_dir_all(runtime).unwrap();
+}
+
+/// QEMU can exit right after binding its QMP socket, before the backend sees it.
+/// The leftover must not block a retry.
+#[cfg(unix)]
+#[test]
+fn failed_real_qemu_launch_does_not_leave_a_blocking_socket() {
+    let Some(executable) = std::env::var_os("FOLE_QEMU_BINARY") else {
+        return;
+    };
+    let runtime = std::env::temp_dir().join(format!("fole-qmp-early-{}", std::process::id()));
+    // `start_minimal_vm` uses a disk image path that must not exist here.
+    assert!(!std::path::Path::new("/tmp/guest.raw").exists());
+    for vm_id in 81..86 {
+        let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+        let error =
+            start_minimal_vm(&mut backend, vm_id, executable.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("exited before QMP"), "{error}");
+        let socket = runtime.join(format!("vm-{vm_id}")).join("qmp.sock");
+        assert!(!socket.exists(), "the dead child's socket must be removed");
+    }
+    std::fs::remove_dir_all(runtime).unwrap();
 }
