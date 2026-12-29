@@ -426,7 +426,13 @@ inherited disks. `QemuLaunchConfig` is unchanged.
 comma escaping, refused paths, and refused backend settings.
 `tests/qemu_backend_contract.rs` covers refusal while running and, when
 `FOLE_QEMU_BINARY`, `FOLE_QEMU_FIRMWARE_CODE`, and `FOLE_QEMU_FIRMWARE_VARS` are
-set, a real QEMU start and stop. That run does not check that the guest boots.
+set, a real QEMU start and stop. While that VM runs, the test sends `query-block`
+over a second QMP monitor, which its launcher adds because the backend occupies the
+first. The reply must show exactly two drives, attached to `system.flash0` and
+`system.flash1`, with the configured code file read-only and the vars file writable.
+This was run with QEMU 11.1.4 on `q35` only. It does not check that the guest boots
+or that the two images match. CI does not set the firmware variables, so it skips
+this test.
 `tests/qemu_inherited_disk_contract.rs` compares the arguments an executable
 receives with firmware, a vhost-user device, and inherited disks combined.
 

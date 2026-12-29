@@ -381,10 +381,51 @@ fn qemu_backend_registers_unique_vm_launch_configs() {
     );
 }
 
+/// Writes a launcher that runs `FOLE_QEMU_BINARY` with the backend's arguments
+/// and a second QMP monitor, because the backend occupies the only one it adds.
+/// Returns the launcher and the monitor socket.
+#[cfg(unix)]
+fn qemu_with_second_monitor(directory: &std::path::Path) -> (PathBuf, PathBuf) {
+    let launcher = directory.join("qemu");
+    // Written by another process, so no parallel test can inherit a writable
+    // descriptor and make the launch fail with ETXTBSY.
+    let status = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"printf '%s\n' '#!/bin/sh' 'exec "$FOLE_QEMU_BINARY" "$@" -qmp "unix:$0.qmp,server=on,wait=off"' > "$1" && chmod +x "$1""#,
+            "sh",
+        ])
+        .arg(&launcher)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    (launcher, directory.join("qemu.qmp"))
+}
+
+/// Returns QEMU's one-line reply to `query-block`.
+#[cfg(unix)]
+fn query_block(monitor: &std::path::Path) -> std::io::Result<String> {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut stream = std::os::unix::net::UnixStream::connect(monitor)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    stream.write_all(
+        b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"query-block\",\"id\":\"fole-block\"}\n",
+    )?;
+    // The greeting, the first reply, and any events do not carry this ID.
+    BufReader::new(stream)
+        .lines()
+        .find(|line| {
+            line.as_ref()
+                .map_or(true, |line| line.contains("\"fole-block\""))
+        })
+        .unwrap_or_else(|| Err(std::io::ErrorKind::UnexpectedEof.into()))
+}
+
 #[test]
 #[cfg(unix)]
 fn qemu_backend_starts_and_stops_a_vm_with_uefi_firmware() {
-    let (Some(executable), Some(code), Some(vars_template)) = (
+    let (Some(_), Some(code), Some(vars_template)) = (
         std::env::var_os("FOLE_QEMU_BINARY"),
         std::env::var_os("FOLE_QEMU_FIRMWARE_CODE"),
         std::env::var_os("FOLE_QEMU_FIRMWARE_VARS"),
@@ -395,6 +436,8 @@ fn qemu_backend_starts_and_stops_a_vm_with_uefi_firmware() {
     std::fs::create_dir_all(&directory).unwrap();
     let vars = directory.join("guest-vars.fd");
     std::fs::copy(vars_template, &vars).unwrap();
+    let code = PathBuf::from(code);
+    let (executable, monitor) = qemu_with_second_monitor(&directory);
 
     let mut backend = fole::qemu::QemuBackend::new(directory.join("runtime"))
         .with_shutdown_timeout(std::time::Duration::from_millis(100));
@@ -402,7 +445,7 @@ fn qemu_backend_starts_and_stops_a_vm_with_uefi_firmware() {
         .configure_vm(
             89,
             QemuLaunchConfig {
-                executable: executable.into(),
+                executable,
                 machine: "q35".into(),
                 cpu: "max".into(),
                 accelerator: QemuAccelerator::Tcg,
@@ -415,8 +458,8 @@ fn qemu_backend_starts_and_stops_a_vm_with_uefi_firmware() {
         .set_firmware(
             89,
             Some(QemuFirmwareConfig {
-                code: code.into(),
-                vars,
+                code: code.clone(),
+                vars: vars.clone(),
             }),
         )
         .unwrap();
@@ -439,9 +482,29 @@ fn qemu_backend_starts_and_stops_a_vm_with_uefi_firmware() {
         .unwrap();
     manager.start(89).unwrap();
     assert!(manager.backend_mut().is_running(89).unwrap());
+    // Checked after the stop, so that a failure does not leave QEMU running.
+    let blocks = query_block(&monitor);
     manager.stop(89).unwrap();
     assert!(!manager.backend_mut().is_running(89).unwrap());
     std::fs::remove_dir_all(directory).unwrap();
+
+    // `qdev` names the device that uses a drive. A drive that QEMU only opened
+    // has none. QEMU lists each drive with `device` as its first member.
+    let blocks = blocks.unwrap();
+    let drives: Vec<_> = blocks.split("{\"device\": ").skip(1).collect();
+    assert_eq!(drives.len(), 2, "expected two pflash drives: {blocks}");
+    for (unit, (path, read_only)) in [(code, true), (vars, false)].into_iter().enumerate() {
+        for member in [
+            format!("\"qdev\": \"/machine/system.flash{unit}\""),
+            format!("\"file\": \"{}\"", path.display()),
+            format!("\"ro\": {read_only}"),
+        ] {
+            assert!(
+                drives[unit].contains(&member),
+                "pflash unit {unit} lacks {member}: {blocks}"
+            );
+        }
+    }
 }
 
 #[test]

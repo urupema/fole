@@ -236,7 +236,9 @@ using temporary regular files.
 
 The UEFI launch test also needs OVMF code and variable images that match each
 other. It copies the variable image and is skipped unless all three variables are
-set. It confirms that QEMU starts and stops, not that the guest boots.
+set. It confirms that QEMU starts, attaches the code image read-only and the variable
+copy writable as its two flash devices, and stops. It does not check that the guest
+boots.
 
 ```sh
 FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 \

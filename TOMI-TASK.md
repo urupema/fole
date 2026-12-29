@@ -825,3 +825,28 @@ Limits: the setting lives in the backend, not in the state file, so a new backen
 needs it again. The real test checks start and stop, not that the guest boots, and is
 skipped without the three variables. A `vars` file shared by two VMs is not detected.
 Nothing here provides TPM protection, Secure Boot enforcement, or confidential launch.
+
+## Current slice — real QEMU evidence that both pflash devices are attached
+
+Contract: `qemu_backend_starts_and_stops_a_vm_with_uefi_firmware` fails unless a
+running QEMU reports the code image attached read-only to `system.flash0` and the vars
+image attached writable to `system.flash1`, with no other drive. Library code and the
+public API are unchanged.
+
+Files: `tests/qemu_backend_contract.rs`, `README.md`, `docs/architecture.md`, `.aicp`,
+and this record.
+
+Method: QMP `query-block`, whose `qdev` member names the device using a drive. The
+backend occupies its only monitor, so a test launcher adds a second one.
+
+RED: in a temporary copy, `None` replaced `self.firmware.get(&vm_id)` in
+`src/qemu/backend.rs`. The earlier test passed; the new one failed with an empty drive
+list. It also failed when the drives used `if=none`, which opens but does not attach
+them.
+
+GREEN: the test passes on the unmodified backend with QEMU 11.1.4 and the installed
+OVMF images.
+
+Limits: the test matches the text of QEMU's reply, so a change in member order,
+spacing, or device paths would fail it. Only `q35` is covered. Guest boot and image
+matching are not checked, and CI skips the test because it sets no firmware variables.
