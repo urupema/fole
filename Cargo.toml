@@ -1,0 +1,6 @@
+[package]
+name = "fole"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "General-purpose hypervisor stack for Linux KVM and QEMU"
