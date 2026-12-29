@@ -638,3 +638,78 @@ non-Linux Unix, or an unsupported architecture). Reattachment is unaffected.
 
 Next: test with a real block device under the launcher. The detached-exit work in the
 previous slice is unchanged.
+
+## Current slice — inherited disk map parser
+
+Contract: `parse_inherited_disk_map` turns
+`v1;<fd>:<volume_id>:<device_id>:<role>:<access>[;...]` into
+`QemuInheritedDiskConfig` values in entry order. This is the format that
+`urupema-disk-attach` writes, checked against its source. The role is `boot` or
+`data`, and access is `RO` or `RW`. The function takes text, not an environment
+variable name. This replaces the earlier decision that Fole does not parse the map.
+
+New API: `parse_inherited_disk_map` and `QemuInheritedDiskMapError`. No existing type
+or function changed, and no dependency was added. `verify_inherited_disks` and the
+check at each start are unchanged and still required.
+
+RED: `cargo test --locked --offline --no-fail-fast --test
+qemu_inherited_disk_map_contract --test qemu_inherited_disk_contract` against a stub
+returning an empty list exited 101. All 12 new tests failed on assertions, 11 in the
+new file and one in the existing file. The 24 existing tests passed.
+
+GREEN: the same command passed all 36.
+`FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked --offline` passed
+283 tests, up from 271. `FOLE_QEMU_FORK_BINARY` was not set, so the fork-only checks
+did not run. Also passed the fmt, check, clippy, doc, and package gates listed at the
+top, and `git diff --check`. Removing the canonical-number check, the static
+validation, the access check, or the kind lookup each failed a test.
+
+Decisions:
+
+- Text errors are reported before any descriptor is looked at.
+- Signs, leading zeros, whitespace, a trailing `;`, and an empty map are refused. The
+  launcher writes none of these.
+- A map without a boot disk is accepted. The launcher requires one, but Fole does not.
+- An access mismatch is refused during parsing. Close-on-exec, shared storage, and
+  unlisted descriptors are left to the launch check.
+
+Limits:
+
+- No automated test covers block-device inference, because opening one needs host
+  privileges. A temporary program that opened `/dev/loop0` with `O_PATH` got
+  `BlockDevice`. No block device was read, and the parser was not run under the real
+  launcher.
+- That program also showed that an `O_PATH` descriptor was accepted as read-only, a gap
+  shared with the launch check. The follow-up below closes it.
+- A device ID that starts with a digit or punctuation is valid for the launcher but
+  refused here, as before, because QEMU refuses it.
+- The descriptor can change after parsing. The race limits of the launch check apply.
+
+Files: `src/qemu/inherited_disk.rs`, `src/qemu/mod.rs`,
+`tests/qemu_inherited_disk_map_contract.rs`, `tests/qemu_inherited_disk_contract.rs`,
+`README.md`, `docs/architecture.md`, `.aicp`, and this record.
+
+Next: use the parser in a manager process under the launcher with a real block device.
+
+### Follow-up — `O_PATH` descriptors
+
+Contract: `parse_inherited_disk_map` and `verify_inherited_disks` refuse a descriptor
+opened with `O_PATH` for both `RO` and `RW`, with the existing
+`QemuConfigError::InheritedFdAccessMismatch`. The parser wraps it in `InvalidDisks`.
+Such a descriptor cannot be read or written, but its access bits look read-only.
+
+RED: with production code unchanged, `cargo test --locked --offline --no-fail-fast
+--test qemu_inherited_disk_map_contract --test qemu_inherited_disk_contract` exited 101
+with 36 passed and the 2 new tests failed. For `RO`, the parser returned a disk and the
+launch check returned `Ok(())`. `RW` was already refused.
+
+GREEN: `observe` now includes `O_PATH` in the access mask. The same command passed all
+38 tests.
+
+The launch test moves the descriptor from standard input to 5 and then replaces
+standard input. The Rust runtime treats an `O_PATH` standard input as closed and opens
+an inheritable `/dev/null` as an extra descriptor, which would fail the test for
+another reason.
+
+Files: `src/qemu/inherited_disk.rs`, `src/qemu/mod.rs` (documentation only), both
+inherited-disk test files, `docs/architecture.md`, `.aicp`, and this record.

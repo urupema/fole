@@ -374,11 +374,11 @@ mod linux {
     use super::*;
     use fole::capabilities::IsolationProfile;
     use fole::manager::{HypervisorManager, VmBackend};
-    use fole::qemu::verify_inherited_disks;
+    use fole::qemu::{parse_inherited_disk_map, verify_inherited_disks};
     use fole::reservation::ResourceLedger;
     use std::os::fd::AsRawFd;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     const CHILD_MARKER: &str = "FOLE_TEST_INHERITED_DIRECTORY";
     const DISK_SIZE: usize = 1024 * 1024;
@@ -403,6 +403,15 @@ mod linux {
     }
 
     fn with_redirections(test: &str, redirections: &str) -> Option<PathBuf> {
+        with_stdin_and_redirections(test, Stdio::null(), redirections)
+    }
+
+    /// Lets `redirections` duplicate a descriptor that a shell cannot open itself.
+    fn with_stdin_and_redirections(
+        test: &str,
+        stdin: Stdio,
+        redirections: &str,
+    ) -> Option<PathBuf> {
         if let Some(directory) = std::env::var_os(CHILD_MARKER) {
             return Some(directory.into());
         }
@@ -420,6 +429,7 @@ mod linux {
             .arg(&directory)
             .arg(format!("linux::{test}"))
             .env(CHILD_MARKER, &directory)
+            .stdin(stdin)
             .output()
             .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
@@ -487,6 +497,21 @@ mod linux {
     }
 
     #[test]
+    fn a_parsed_map_of_launcher_descriptors_passes_the_launch_check() {
+        let test = "a_parsed_map_of_launcher_descriptors_passes_the_launch_check";
+        if with_only_disk_descriptors(test).is_none() {
+            return;
+        }
+        let before = [descriptor_flags(5), descriptor_flags(6)];
+        let map = "v1;5:0:root:boot:RO;6:18446744073709551615:data:data:RW";
+        let disks = parse_inherited_disk_map(map).unwrap();
+        assert_eq!(disks, regular_boot_and_data());
+        assert_eq!(verify_inherited_disks(&disks), Ok(()));
+        assert!(build_matching(&disks).is_ok());
+        assert_eq!(before, [descriptor_flags(5), descriptor_flags(6)]);
+    }
+
+    #[test]
     fn verification_rejects_descriptors_that_do_not_match_their_binding() {
         let test = "verification_rejects_descriptors_that_do_not_match_their_binding";
         if with_inherited_descriptors(test).is_none() {
@@ -526,6 +551,35 @@ mod linux {
             check(&|disks| disks[0].fd = 0),
             Err(QemuConfigError::InvalidInheritedFd(0))
         );
+    }
+
+    #[test]
+    fn verification_rejects_a_path_only_descriptor_for_either_access_mode() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        const O_PATH: i32 = 0o10000000;
+        let test = "verification_rejects_a_path_only_descriptor_for_either_access_mode";
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(std::env::current_exe().unwrap())
+            .unwrap();
+        // The Rust runtime opens /dev/null as an extra descriptor if standard input
+        // is path-only, so only descriptor 5 may stay that way.
+        let redirections = "5<&0 0</dev/null 6>&- 7>&- 8>&- 9>&-";
+        if with_stdin_and_redirections(test, file.into(), redirections).is_none() {
+            return;
+        }
+        let before = descriptor_flags(5);
+        for access in [StorageAccess::ReadWrite, StorageAccess::ReadOnly] {
+            let disk = regular(disk(5, 0, "root", StorageRole::Boot, access));
+            assert_eq!(
+                verify_inherited_disks(&[disk]),
+                Err(QemuConfigError::InheritedFdAccessMismatch(5)),
+                "{access:?}"
+            );
+        }
+        assert_eq!(before, descriptor_flags(5));
     }
 
     #[test]

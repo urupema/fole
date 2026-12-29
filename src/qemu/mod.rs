@@ -201,7 +201,8 @@ pub enum QemuConfigError {
     InheritedFdNotOpen(RawFd),
     /// Inherited descriptor is close-on-exec, so QEMU would not receive it.
     InheritedFdNotInheritable(RawFd),
-    /// Descriptor's access mode is not exactly the configured one.
+    /// Descriptor's access mode is not exactly the configured one. An `O_PATH`
+    /// descriptor allows no access, so it never matches.
     InheritedFdAccessMismatch(RawFd),
     /// Descriptor does not refer to the configured kind of storage.
     InheritedFdKindMismatch(RawFd),
@@ -230,6 +231,35 @@ pub enum QemuConfigError {
     /// VirtIO ID and queue settings must be supplied together and be nonzero.
     InvalidVhostUserQueueConfig(String),
 }
+
+/// An inherited disk map was refused. Entries are counted from zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QemuInheritedDiskMapError {
+    /// The map does not start with `v1;`.
+    UnsupportedVersion,
+    /// An entry is empty or does not have exactly five fields.
+    MalformedEntry { entry: usize },
+    /// The descriptor is not a canonical decimal number that fits [`RawFd`].
+    InvalidFd { entry: usize },
+    /// The volume ID is not a canonical decimal `u64`.
+    InvalidVolumeId { entry: usize },
+    /// The role is not `boot` or `data`.
+    InvalidRole { entry: usize },
+    /// The access mode is not `RO` or `RW`.
+    InvalidAccess { entry: usize },
+    /// The open descriptor is neither a block device nor a regular file.
+    UnsupportedDescriptor(RawFd),
+    /// The entries are well formed, but the disks they describe are not valid.
+    InvalidDisks(QemuConfigError),
+}
+
+impl std::fmt::Display for QemuInheritedDiskMapError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "invalid inherited disk map: {self:?}")
+    }
+}
+
+impl std::error::Error for QemuInheritedDiskMapError {}
 
 impl std::fmt::Display for QemuConfigError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -702,4 +732,4 @@ mod inherited_disk;
 mod qmp;
 pub use backend::{QemuBackend, QemuBackendError};
 use inherited_disk::validate_inherited_disks;
-pub use inherited_disk::verify_inherited_disks;
+pub use inherited_disk::{parse_inherited_disk_map, verify_inherited_disks};

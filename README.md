@@ -101,8 +101,13 @@ device ID, role, and access must equal one persisted attachment.
   inheritable descriptor or change descriptor flags during a start.
 
 This is a data path only. It provides no confidentiality: the host, QEMU, and any
-other process holding the descriptor can access the disk contents. Fole does not
-parse launcher environment variables. The consumer maps them to this type.
+other process holding the descriptor can access the disk contents.
+
+A consumer can fill in these values itself or pass a launcher's version 1 map,
+`v1;<fd>:<volume_id>:<device_id>:<role>:<access>[;...]`, to
+`parse_inherited_disk_map`. The role is `boot` or `data`, and access is `RO` or
+`RW`. The kind comes from the open descriptor. Fole does not read environment
+variables, so the consumer supplies the text.
 
 Network attachments similarly record consumer-owned network IDs and stable
 guest interface IDs. The same network may be attached to more than one guest

@@ -1,14 +1,96 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Checks of inherited disk descriptors before a launch.
+//! Parsing of inherited disk maps, and checks of the descriptors before a launch.
 //!
 //! The crate forbids unsafe code, so descriptors are observed through `/proc`
 //! and never changed.
 
 use std::{collections::BTreeSet, os::fd::RawFd, path::Path};
 
-use super::{validate_name, QemuConfigError, QemuInheritedDiskConfig, QemuInheritedDiskKind};
-use crate::storage::{validate_storage_attachments, StorageAccess, StorageAttachment};
+use super::{
+    validate_name, QemuConfigError, QemuInheritedDiskConfig, QemuInheritedDiskKind,
+    QemuInheritedDiskMapError,
+};
+use crate::storage::{validate_storage_attachments, StorageAccess, StorageAttachment, StorageRole};
+
+/// Parses a version 1 inherited disk map and looks up the kind of each open descriptor.
+///
+/// The format is `v1;<fd>:<volume_id>:<device_id>:<role>:<access>[;...]`, where role
+/// is `boot` or `data` and access is `RO` or `RW`. Numbers are plain decimal without
+/// a sign or leading zeros. Nothing is trimmed, and at least one entry is required.
+/// The result keeps the order of the entries.
+///
+/// The whole map is validated before any descriptor is looked at. Each descriptor
+/// must then be a block device or regular file, open in exactly the given access
+/// mode. The kind is not part of the format, so it is taken from the descriptor.
+///
+/// The caller supplies the text; this reads no environment variable. Descriptors
+/// are not changed, and this does not replace [`verify_inherited_disks`], which
+/// also checks inheritance, shared storage, and unlisted descriptors.
+pub fn parse_inherited_disk_map(
+    map: &str,
+) -> Result<Vec<QemuInheritedDiskConfig>, QemuInheritedDiskMapError> {
+    let mut disks = map
+        .strip_prefix("v1;")
+        .ok_or(QemuInheritedDiskMapError::UnsupportedVersion)?
+        .split(';')
+        .enumerate()
+        .map(|(entry, text)| parse_entry(entry, text))
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_inherited_disks(&disks).map_err(QemuInheritedDiskMapError::InvalidDisks)?;
+    for disk in &mut disks {
+        let fd = disk.fd;
+        let observed = observe(fd)
+            .and_then(|observed| observed.ok_or(QemuConfigError::InheritedFdNotOpen(fd)))
+            .map_err(QemuInheritedDiskMapError::InvalidDisks)?;
+        disk.kind = observed
+            .kind
+            .ok_or(QemuInheritedDiskMapError::UnsupportedDescriptor(fd))?;
+        if observed.access != Some(disk.access) {
+            return Err(QemuInheritedDiskMapError::InvalidDisks(
+                QemuConfigError::InheritedFdAccessMismatch(fd),
+            ));
+        }
+    }
+    Ok(disks)
+}
+
+fn parse_entry(
+    entry: usize,
+    text: &str,
+) -> Result<QemuInheritedDiskConfig, QemuInheritedDiskMapError> {
+    let fields: Vec<_> = text.split(':').collect();
+    let [fd, volume_id, device_id, role, access] = fields[..] else {
+        return Err(QemuInheritedDiskMapError::MalformedEntry { entry });
+    };
+    Ok(QemuInheritedDiskConfig {
+        fd: parse_decimal(fd)
+            .and_then(|fd| RawFd::try_from(fd).ok())
+            .ok_or(QemuInheritedDiskMapError::InvalidFd { entry })?,
+        volume_id: parse_decimal(volume_id)
+            .ok_or(QemuInheritedDiskMapError::InvalidVolumeId { entry })?,
+        device_id: device_id.to_owned(),
+        role: match role {
+            "boot" => StorageRole::Boot,
+            "data" => StorageRole::Data,
+            _ => return Err(QemuInheritedDiskMapError::InvalidRole { entry }),
+        },
+        access: match access {
+            "RO" => StorageAccess::ReadOnly,
+            "RW" => StorageAccess::ReadWrite,
+            _ => return Err(QemuInheritedDiskMapError::InvalidAccess { entry }),
+        },
+        // Provisional. The caller replaces it with the kind of the open descriptor.
+        kind: QemuInheritedDiskKind::BlockDevice,
+    })
+}
+
+/// Accepts only the canonical form, so signs and leading zeros are refused.
+fn parse_decimal(text: &str) -> Option<u64> {
+    text.parse()
+        .ok()
+        .filter(|number: &u64| number.to_string() == text)
+}
 
 /// Checks that this process can pass the disks' open descriptors to QEMU.
 ///
@@ -124,7 +206,7 @@ pub(super) fn any_would_be_inherited(
 
 struct Observed {
     close_on_exec: bool,
-    /// `None` for a write-only descriptor.
+    /// `None` for a write-only or `O_PATH` descriptor.
     access: Option<StorageAccess>,
     /// `None` for anything that cannot hold a raw disk.
     kind: Option<QemuInheritedDiskKind>,
@@ -137,6 +219,9 @@ fn observe(fd: RawFd) -> Result<Option<Observed>, QemuConfigError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     const O_ACCMODE: u32 = 0o3;
+    // Has this value on every architecture that `descriptor_flags` supports. Such a
+    // descriptor cannot be read or written, but its access bits look read-only.
+    const O_PATH: u32 = 0o10000000;
     let Some(flags) = descriptor_flags(fd)? else {
         return Ok(None);
     };
@@ -159,7 +244,7 @@ fn observe(fd: RawFd) -> Result<Option<Observed>, QemuConfigError> {
     };
     Ok(Some(Observed {
         close_on_exec: flags & O_CLOEXEC != 0,
-        access: match flags & O_ACCMODE {
+        access: match flags & (O_ACCMODE | O_PATH) {
             0 => Some(StorageAccess::ReadOnly),
             2 => Some(StorageAccess::ReadWrite),
             _ => None,

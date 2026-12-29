@@ -305,8 +305,26 @@ access-mode parity, and maps the boot role to QEMU boot order.
 A launcher can open and claim a VM's disks, then start the manager as a child
 with those descriptors. `QemuInheritedDiskConfig` binds one descriptor number to
 a volume ID, device ID, role, and access mode. Path disks and inherited disks
-together must match the persisted attachments one-to-one. Mapping a launcher's
-own format to this type belongs to the consumer.
+together must match the persisted attachments one-to-one.
+
+`parse_inherited_disk_map` builds these configurations from the version 1 text
+format `v1;<fd>:<volume_id>:<device_id>:<role>:<access>[;...]`:
+
+- Role is `boot` or `data`, and access is `RO` or `RW`. Numbers are decimal without
+  a sign or leading zeros. Nothing is trimmed, and at least one entry is required.
+- The version, every field, and the uniqueness, device ID, and single-boot-disk
+  rules are checked before any descriptor is looked at. A map without a boot disk
+  is accepted.
+- The format has no storage kind, so the parser takes it from the open descriptor.
+  It also refuses a descriptor whose access mode differs from the entry. An `O_PATH`
+  descriptor allows no access, so the parser and the launch check refuse it for both
+  modes with `InheritedFdAccessMismatch`.
+- Errors are `QemuInheritedDiskMapError`, which gives the zero-based entry of a
+  malformed field.
+
+The parser takes text only. Reading it from an environment variable or elsewhere,
+and mapping any other format, belongs to the consumer. Parsing does not replace the
+launch check below, which still runs at every start.
 
 QEMU receives each descriptor with `-add-fd` and opens it as `/dev/fdset/N` below
 a raw node. Both block nodes carry the access mode, because QEMU accepts only a
