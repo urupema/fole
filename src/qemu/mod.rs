@@ -63,6 +63,11 @@ pub enum QemuInheritedDiskKind {
 /// starts. Fole never changes, duplicates, or closes it. See
 /// [`QemuBackend::set_inherited_disks`] for the launch rules.
 ///
+/// Fole checks for conflicting descriptors only inside one backend process. The
+/// consumer must not hand the same open file description to more than one QEMU.
+/// That applies even when the descriptor was opened with `O_EXCL`, since that
+/// protects against some new block-device opens, not reuse of this descriptor.
+///
 /// This is a data path only. It gives no confidentiality: the host, QEMU, and
 /// every other process holding the descriptor can access the disk contents.
 #[derive(Debug, Clone, PartialEq, Eq)]

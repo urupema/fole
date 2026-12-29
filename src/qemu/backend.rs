@@ -180,6 +180,17 @@ impl QemuBackend {
     /// during a start. Fole does not control other processes that the consumer
     /// spawns.
     ///
+    /// This check is local to this backend process. It does not prevent a different
+    /// process from receiving the same open file description and starting another
+    /// QEMU with it. The consumer must give a writable disk description to one VM
+    /// only, and must not reuse it until that VM has exited. A block descriptor
+    /// opened with `O_EXCL` can keep the kernel's exclusive claim alive across
+    /// inheritance and refuse another `O_EXCL` open, but Fole cannot verify that
+    /// flag and it does not prevent ordinary opens or reuse of the same descriptor.
+    /// QEMU's image locks do not prevent two processes from sharing one inherited
+    /// open file description. This is cooperative single-host ownership, not a
+    /// defense against a privileged host.
+    ///
     /// This is a data path only and gives no confidentiality.
     pub fn set_inherited_disks(
         &mut self,

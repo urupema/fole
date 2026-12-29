@@ -353,6 +353,17 @@ Limits:
   descriptors are rejected for every VM, so a manager whose launcher leaks an
   inheritable descriptor cannot start any VM until that is fixed. Children spawned by the consumer are not covered. One
   manager process per VM is the simplest safe arrangement.
+- **No cross-process disk ownership.** Fole checks configured descriptors only
+  within one backend process. The consumer must give a writable open file
+  description to one VM and must not reuse it until that QEMU exits. Passing the
+  same descriptor to a second process can start another QEMU against the same
+  storage. A block device opened with `O_EXCL` keeps its kernel claim while any
+  inherited reference remains and can refuse another `O_EXCL` open, but Fole
+  cannot verify that flag and ordinary opens can still succeed. Regular-file
+  `O_EXCL` does not provide this protection. QEMU image locks also do not stop
+  multiple QEMU processes that share the same open file description. This is a
+  cooperative single-host ownership rule and does not constrain privileged host
+  software.
 - The descriptor checks and the spawn are separate steps, and the list is not read
   atomically. Another thread can open an inheritable descriptor, clear
   close-on-exec, or replace a listed descriptor after it was checked, and QEMU then

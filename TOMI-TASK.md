@@ -713,3 +713,29 @@ another reason.
 
 Files: `src/qemu/inherited_disk.rs`, `src/qemu/mod.rs` (documentation only), both
 inherited-disk test files, `docs/architecture.md`, `.aicp`, and this record.
+
+### Follow-up — cross-process inherited-disk ownership
+
+Contract boundary: Fole refuses a second VM that would inherit a listed descriptor
+from another VM in the same `QemuBackend`. It does not arbitrate descriptor reuse
+between separate processes. The consumer must give each writable open file
+description to one QEMU and must not hand it out again before that QEMU exits.
+
+The Claude Code Bridge review ran two Fole processes sharing one writable
+descriptor and started four QEMU processes concurrently. The source also confirms
+that the duplicate-storage check is local to one verification call and that
+`QemuBackend::check_inherited_disks` only inspects one backend's configured VMs.
+`/proc/self/fdinfo` does not expose whether the original block open used `O_EXCL`,
+and QEMU can receive the same descriptor again through `-add-fd`.
+
+No cross-process lock was added. A separate lock-file protocol would be
+cooperative, would require a trusted common lock directory and lifecycle-safe
+passing of lock descriptors into QEMU, and still could not constrain privileged
+host software. Do not treat `O_EXCL` as proof against reuse of the same descriptor.
+Regular-file `O_EXCL` is not an ownership mechanism. This API makes no claim to
+protect storage from other host processes or a privileged owner.
+
+I checked the documentation and AICP against the implementation.
+`cargo doc --locked --offline --no-deps`, the AICP checker, and `git diff --check`
+passed. No behavior changed, so no RED/GREEN cycle applies. The experiment is an
+audit finding, not proof that every QEMU/storage path behaves identically.
