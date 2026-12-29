@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 
 use super::{
-    build_arguments_for_bindings,
+    build_arguments_for_bindings_with_firmware, firmware_arguments,
     inherited_disk::{any_would_be_inherited, validate_inherited_disks},
     qmp::{QmpConnectError, QmpError, QmpSession},
     validate_devices_for_launch, validate_network_for_launch, validate_storage_for_launch,
-    verify_inherited_disks, QemuBindings, QemuConfigError, QemuInheritedDiskConfig,
-    QemuLaunchConfig, QemuVhostUserDeviceConfig,
+    verify_inherited_disks, QemuBindings, QemuConfigError, QemuFirmwareConfig,
+    QemuInheritedDiskConfig, QemuLaunchConfig, QemuVhostUserDeviceConfig,
 };
 use crate::network::NetworkAttachment;
 use crate::{
@@ -98,6 +98,7 @@ pub struct QemuBackend {
     configurations: std::collections::BTreeMap<u64, QemuLaunchConfig>,
     vhost_user_devices: std::collections::BTreeMap<u64, Vec<QemuVhostUserDeviceConfig>>,
     inherited_disks: std::collections::BTreeMap<u64, Vec<QemuInheritedDiskConfig>>,
+    firmware: std::collections::BTreeMap<u64, QemuFirmwareConfig>,
     processes: std::collections::BTreeMap<u64, ManagedProcess>,
     /// VMs whose latest process was reaped by this backend.
     reaped: std::collections::BTreeSet<u64>,
@@ -112,6 +113,7 @@ impl QemuBackend {
             configurations: std::collections::BTreeMap::new(),
             vhost_user_devices: std::collections::BTreeMap::new(),
             inherited_disks: std::collections::BTreeMap::new(),
+            firmware: std::collections::BTreeMap::new(),
             processes: std::collections::BTreeMap::new(),
             reaped: std::collections::BTreeSet::new(),
             shutdown_timeout: std::time::Duration::from_secs(30),
@@ -205,6 +207,40 @@ impl QemuBackend {
         }
         validate_inherited_disks(&disks).map_err(QemuBackendError::Config)?;
         self.inherited_disks.insert(vm_id, disks);
+        Ok(())
+    }
+
+    /// Sets the UEFI firmware of a configured VM, replacing any earlier setting.
+    ///
+    /// `None` restores QEMU's default firmware, which is legacy BIOS on x86 PCs.
+    /// The setting applies to every later start by this backend. It is not saved
+    /// to disk, so set it again on a new backend. A VM whose process this backend
+    /// already tracks is refused.
+    ///
+    /// Paths are checked as text only, as in
+    /// [`build_arguments_for_bindings_with_firmware`]. Missing or unsuitable files
+    /// make the start fail or the guest not boot. Fole does not detect two VMs
+    /// configured with the same `vars` file.
+    ///
+    /// This is a boot option, not a security control. See [`QemuFirmwareConfig`].
+    pub fn set_firmware(
+        &mut self,
+        vm_id: u64,
+        firmware: Option<QemuFirmwareConfig>,
+    ) -> Result<(), QemuBackendError> {
+        if !self.configurations.contains_key(&vm_id) {
+            return Err(QemuBackendError::UnknownVm { vm_id });
+        }
+        if self.processes.contains_key(&vm_id) {
+            return Err(QemuBackendError::AlreadyRunning { vm_id });
+        }
+        if let Some(firmware) = firmware {
+            // Building the arguments is what validates the paths.
+            firmware_arguments(&firmware).map_err(QemuBackendError::Config)?;
+            self.firmware.insert(vm_id, firmware);
+        } else {
+            self.firmware.remove(&vm_id);
+        }
         Ok(())
     }
 
@@ -537,7 +573,7 @@ impl crate::manager::VmBackend for QemuBackend {
         let socket_text = socket
             .to_str()
             .ok_or_else(|| QemuBackendError::InvalidRuntimePath(socket.clone()).to_string())?;
-        let arguments = build_arguments_for_bindings(
+        let arguments = build_arguments_for_bindings_with_firmware(
             launch,
             resources,
             socket_text,
@@ -548,6 +584,7 @@ impl crate::manager::VmBackend for QemuBackend {
                 devices,
                 inherited_disks: self.inherited_disks_for(vm_id),
             },
+            self.firmware.get(&vm_id),
         )
         .map_err(|error| QemuBackendError::Config(error).to_string())?;
         // Checked last, so that little can change before the descriptors are used.

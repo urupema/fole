@@ -790,6 +790,38 @@ reached its boot manager. The vars copy changed and the code image did not. This
 run is not automated.
 
 Limits: checks are textual, so links to one file are not detected. Machine support
-for pflash is left to QEMU. `QemuBackend` cannot launch with firmware yet. The vars
+for pflash is left to QEMU. Backend wiring is recorded in the next slice. The vars
 file is an ordinary host file and is not TPM protected. The two new
 `QemuConfigError` variants break consumers that match the enum exhaustively.
+
+## Current slice — UEFI firmware in `QemuBackend`
+
+Contract: `QemuBackend::set_firmware(vm_id, Option<QemuFirmwareConfig>)` stores the
+firmware of one VM, and every later start passes it to
+`build_arguments_for_bindings_with_firmware` with the VM's vhost-user devices and
+inherited disks. `None` restores the default. An unconfigured VM returns
+`UnknownVm`, a tracked process returns `AlreadyRunning`, and invalid paths return
+`Config`. `QemuLaunchConfig` is unchanged.
+
+Files: `src/qemu/backend.rs`, `src/qemu/mod.rs` (documentation only),
+`tests/qemu_backend_contract.rs`, `tests/qemu_firmware_contract.rs`,
+`tests/qemu_inherited_disk_contract.rs`, `README.md`, `docs/architecture.md`,
+`.aicp`, and this record.
+
+RED: `cargo test --locked --offline --test qemu_backend_contract
+qemu_backend_starts_and_stops_a_vm_with_uefi_firmware` did not compile, because
+`set_firmware` did not exist. With a no-op stub that test passed on real QEMU, so it
+cannot show that firmware is applied. Three more tests failed on their assertions
+against the stub: refused settings, refusal while running, and the arguments received
+by a recording executable with firmware, vhost-user, and inherited disks combined.
+
+GREEN: all four pass. The full suite passed 294 tests, both without the QEMU
+variables and with `FOLE_QEMU_BINARY`, `FOLE_QEMU_FIRMWARE_CODE`, and
+`FOLE_QEMU_FIRMWARE_VARS` set to QEMU 11.1.4 and the installed OVMF images. A manual
+wrapper run confirmed that the real test passes both pflash drives. The fmt, check,
+clippy, and doc commands above also passed.
+
+Limits: the setting lives in the backend, not in the state file, so a new backend
+needs it again. The real test checks start and stop, not that the guest boots, and is
+skipped without the three variables. A `vars` file shared by two VMs is not detected.
+Nothing here provides TPM protection, Secure Boot enforcement, or confidential launch.

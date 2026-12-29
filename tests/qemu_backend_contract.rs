@@ -7,7 +7,7 @@ use fole::device::DeviceAssignment;
 use fole::network::NetworkAttachment;
 use fole::qemu::{
     build_arguments, build_arguments_for_attachments, DiskFormat, QemuAccelerator, QemuDiskConfig,
-    QemuLaunchConfig, QemuNetworkBackend, QemuNetworkConfig,
+    QemuFirmwareConfig, QemuLaunchConfig, QemuNetworkBackend, QemuNetworkConfig,
 };
 use fole::storage::{StorageAccess, StorageAttachment, StorageRole};
 use fole::VmConfig;
@@ -379,6 +379,69 @@ fn qemu_backend_registers_unique_vm_launch_configs() {
         backend.configure_vm(3, launch),
         Err(fole::qemu::QemuBackendError::DuplicateVm { vm_id: 3 })
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn qemu_backend_starts_and_stops_a_vm_with_uefi_firmware() {
+    let (Some(executable), Some(code), Some(vars_template)) = (
+        std::env::var_os("FOLE_QEMU_BINARY"),
+        std::env::var_os("FOLE_QEMU_FIRMWARE_CODE"),
+        std::env::var_os("FOLE_QEMU_FIRMWARE_VARS"),
+    ) else {
+        return;
+    };
+    let directory = std::env::temp_dir().join(format!("fole-qemu-uefi-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let vars = directory.join("guest-vars.fd");
+    std::fs::copy(vars_template, &vars).unwrap();
+
+    let mut backend = fole::qemu::QemuBackend::new(directory.join("runtime"))
+        .with_shutdown_timeout(std::time::Duration::from_millis(100));
+    backend
+        .configure_vm(
+            89,
+            QemuLaunchConfig {
+                executable: executable.into(),
+                machine: "q35".into(),
+                cpu: "max".into(),
+                accelerator: QemuAccelerator::Tcg,
+                disks: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+    backend
+        .set_firmware(
+            89,
+            Some(QemuFirmwareConfig {
+                code: code.into(),
+                vars,
+            }),
+        )
+        .unwrap();
+
+    let mut manager = fole::manager::HypervisorManager::new(
+        backend,
+        fole::reservation::ResourceLedger::new(VmConfig {
+            vcpus: 1,
+            memory_mib: 128,
+        }),
+    );
+    manager
+        .register(
+            89,
+            VmConfig {
+                vcpus: 1,
+                memory_mib: 64,
+            },
+        )
+        .unwrap();
+    manager.start(89).unwrap();
+    assert!(manager.backend_mut().is_running(89).unwrap());
+    manager.stop(89).unwrap();
+    assert!(!manager.backend_mut().is_running(89).unwrap());
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -1074,6 +1137,38 @@ fn reattached_vm_stays_running_when_only_its_qmp_session_is_lost() {
     assert_eq!(backend.is_running(74), Ok(true), "session lost");
     assert_eq!(backend.is_running(74), Ok(true), "session replaced");
     assert!(socket.exists(), "the live VM must stay reachable");
+    std::fs::remove_dir_all(runtime).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn firmware_of_a_running_vm_cannot_change() {
+    let (runtime, _) = scripted_qmp_peer("qmp-firmware", 90, |_, _| PeerAction::Reply);
+    let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+    backend
+        .configure_vm(
+            90,
+            QemuLaunchConfig {
+                executable: PathBuf::from("qemu-system-x86_64"),
+                machine: "q35".into(),
+                cpu: "max".into(),
+                accelerator: QemuAccelerator::Tcg,
+                disks: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(backend.is_running(90), Ok(true));
+    let firmware = QemuFirmwareConfig {
+        code: "/fw/CODE.fd".into(),
+        vars: "/vm/VARS.fd".into(),
+    };
+    for setting in [Some(firmware), None] {
+        assert_eq!(
+            backend.set_firmware(90, setting),
+            Err(fole::qemu::QemuBackendError::AlreadyRunning { vm_id: 90 })
+        );
+    }
     std::fs::remove_dir_all(runtime).unwrap();
 }
 

@@ -12,8 +12,8 @@ use std::{
 use fole::network::NetworkAttachment;
 use fole::qemu::{
     build_arguments_for_bindings, build_arguments_for_bindings_with_firmware, DiskFormat,
-    QemuAccelerator, QemuBindings, QemuConfigError, QemuDiskConfig, QemuFirmwareConfig,
-    QemuLaunchConfig, QemuNetworkBackend, QemuNetworkConfig,
+    QemuAccelerator, QemuBackend, QemuBackendError, QemuBindings, QemuConfigError, QemuDiskConfig,
+    QemuFirmwareConfig, QemuLaunchConfig, QemuNetworkBackend, QemuNetworkConfig,
 };
 use fole::storage::{StorageAccess, StorageAttachment, StorageRole};
 use fole::VmConfig;
@@ -188,4 +188,31 @@ fn rejects_one_file_as_both_code_and_vars() {
             Err(QemuConfigError::SharedFirmwarePath(vars.into()))
         );
     }
+}
+
+#[test]
+fn backend_refuses_firmware_for_unknown_vms_and_invalid_paths() {
+    let valid = firmware("/fw/CODE.fd", "/vm/VARS.fd");
+    let mut backend = QemuBackend::new(std::env::temp_dir().join("fole-firmware-unused"));
+    for setting in [Some(valid.clone()), None] {
+        assert_eq!(
+            backend.set_firmware(1, setting),
+            Err(QemuBackendError::UnknownVm { vm_id: 1 })
+        );
+    }
+    backend.configure_vm(1, launch()).unwrap();
+    assert_eq!(
+        backend.set_firmware(1, Some(firmware("CODE.fd", "/vm/VARS.fd"))),
+        Err(QemuBackendError::Config(
+            QemuConfigError::InvalidFirmwarePath("CODE.fd".into())
+        ))
+    );
+    assert_eq!(
+        backend.set_firmware(1, Some(firmware("/fw/CODE.fd", "/fw/CODE.fd"))),
+        Err(QemuBackendError::Config(
+            QemuConfigError::SharedFirmwarePath("/fw/CODE.fd".into())
+        ))
+    );
+    assert_eq!(backend.set_firmware(1, Some(valid)), Ok(()));
+    assert_eq!(backend.set_firmware(1, None), Ok(()));
 }

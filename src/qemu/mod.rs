@@ -381,7 +381,7 @@ pub fn build_arguments_for_bindings(
 ///
 /// Firmware paths are checked as text only. This does not open the files, resolve
 /// symbolic links, or check that the machine type has parallel flash.
-/// [`QemuBackend`] does not use this function and launches without firmware.
+/// [`QemuBackend::set_firmware`] selects the firmware that a backend launches with.
 pub fn build_arguments_for_bindings_with_firmware(
     launch: &QemuLaunchConfig,
     resources: VmConfig,

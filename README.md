@@ -109,12 +109,17 @@ A consumer can fill in these values itself or pass a launcher's version 1 map,
 `RW`. The kind comes from the open descriptor. Fole does not read environment
 variables, so the consumer supplies the text.
 
-x86 guests use QEMU's default legacy BIOS. To build arguments for a UEFI guest,
-pass a `QemuFirmwareConfig` with absolute `code` and `vars` paths to
-`build_arguments_for_bindings_with_firmware`. The guest gets the code image
-read-only and the variable store writable. Give each VM its own `vars` file. It is
-an ordinary host file, neither encrypted nor protected by a TPM. `QemuBackend`
-does not accept firmware yet, so it still launches VMs without it.
+x86 guests use QEMU's default legacy BIOS. To launch a UEFI guest, pass
+a `QemuFirmwareConfig` with absolute `code` and `vars` paths to
+`QemuBackend::set_firmware` while the VM is stopped. `None` restores the default.
+The setting applies to every later start by that backend but is not saved in the
+state file, so set it again after a manager restart. To build arguments without a
+backend, use `build_arguments_for_bindings_with_firmware`.
+
+The guest gets the code image read-only and the variable store writable. Give each
+VM its own `vars` file; Fole neither creates it nor detects sharing. It is an
+ordinary host file, neither encrypted nor protected by a TPM, and using UEFI
+firmware does not mean that Secure Boot is enforced.
 
 Network attachments similarly record consumer-owned network IDs and stable
 guest interface IDs. The same network may be attached to more than one guest
@@ -228,6 +233,18 @@ FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked
 With either `FOLE_QEMU_BINARY` or `FOLE_QEMU_FORK_BINARY` set, an x86 guest also
 boots from a read-only inherited descriptor and writes through a writable one,
 using temporary regular files.
+
+The UEFI launch test also needs OVMF code and variable images that match each
+other. It copies the variable image and is skipped unless all three variables are
+set. It confirms that QEMU starts and stops, not that the guest boots.
+
+```sh
+FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 \
+FOLE_QEMU_FIRMWARE_CODE=/path/to/OVMF_CODE.fd \
+FOLE_QEMU_FIRMWARE_VARS=/path/to/OVMF_VARS.fd \
+  cargo test --locked --test qemu_backend_contract \
+  qemu_backend_starts_and_stops_a_vm_with_uefi_firmware
+```
 
 The QEMU fork test-device integration can be run separately.
 

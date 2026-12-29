@@ -409,10 +409,26 @@ variable store, writable. Explicit unit numbers fix which image is which.
 - **The variable store is not TPM protected.** It is an ordinary writable host
   file, with no encryption, integrity check, or rollback protection. This is not
   measured boot, and it is no evidence that Secure Boot is enforced.
-- `QemuBackend` has no firmware setting and still launches without it.
+
+`QemuBackend::set_firmware` keeps an optional `QemuFirmwareConfig` for each VM, and
+every start passes it to this builder together with the VM's vhost-user devices and
+inherited disks. `QemuLaunchConfig` is unchanged.
+
+- The setting survives stops and restarts of the VM within one backend. It is not
+  part of the state file, so a consumer sets it again on a new backend.
+- `None` restores the default firmware.
+- An unconfigured VM returns `UnknownVm`, and a VM whose process the backend
+  tracks returns `AlreadyRunning`, as for `set_inherited_disks`. Invalid paths
+  are refused when set and leave the earlier setting in place.
+- Two VMs configured with the same `vars` file are not detected.
 
 `tests/qemu_firmware_contract.rs` covers the unchanged default, argument order,
-comma escaping, and refused paths.
+comma escaping, refused paths, and refused backend settings.
+`tests/qemu_backend_contract.rs` covers refusal while running and, when
+`FOLE_QEMU_BINARY`, `FOLE_QEMU_FIRMWARE_CODE`, and `FOLE_QEMU_FIRMWARE_VARS` are
+set, a real QEMU start and stop. That run does not check that the guest boots.
+`tests/qemu_inherited_disk_contract.rs` compares the arguments an executable
+receives with firmware, a vhost-user device, and inherited disks combined.
 
 ### Phase 7 — network and gateway policy — in progress
 

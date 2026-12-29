@@ -803,6 +803,92 @@ mod linux {
     }
 
     #[test]
+    fn every_start_combines_firmware_with_vhost_user_and_inherited_disks() {
+        use fole::device::DeviceAssignment;
+        use fole::qemu::{
+            build_arguments_for_bindings_with_firmware, QemuFirmwareConfig,
+            QemuVhostUserDeviceConfig,
+        };
+
+        let test = "every_start_combines_firmware_with_vhost_user_and_inherited_disks";
+        let Some(directory) = with_only_disk_descriptors(test) else {
+            return;
+        };
+        let recorded = directory.join("arguments");
+        let mut launch = launch();
+        launch.executable = write_executable(
+            &directory.join("qemu"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                recorded.display()
+            ),
+        );
+        let disks = regular_boot_and_data();
+        let storage = attachments(&disks);
+        let vhost_user_devices = [QemuVhostUserDeviceConfig {
+            device_id: "host-gpu".into(),
+            id: "gpu0".into(),
+            model: "vhost-user-gpu-pci".into(),
+            socket: "/run/devices/gpu0.sock".into(),
+            virtio_device_id: None,
+            queue_count: None,
+            queue_size: None,
+        }];
+        let devices = [DeviceAssignment {
+            device_id: "host-gpu".into(),
+            guest_device_id: "gpu0".into(),
+        }];
+        let firmware = QemuFirmwareConfig {
+            code: "/fw/CODE.fd".into(),
+            vars: "/vm/VARS.fd".into(),
+        };
+
+        let runtime = directory.join("runtime");
+        let mut backend = QemuBackend::new(runtime.clone());
+        backend
+            .configure_vm_with_vhost_user_devices(1, launch.clone(), vhost_user_devices.to_vec())
+            .unwrap();
+        backend.set_inherited_disks(1, disks.clone()).unwrap();
+        backend.set_firmware(1, Some(firmware.clone())).unwrap();
+
+        let assert_launched_with = |backend: &mut QemuBackend, firmware| {
+            let error = backend
+                .start(
+                    1,
+                    RESOURCES,
+                    IsolationProfile::Standard,
+                    &storage,
+                    &[],
+                    &devices,
+                )
+                .unwrap_err();
+            assert!(error.contains("exited before QMP"), "{error}");
+            let expected = build_arguments_for_bindings_with_firmware(
+                &launch,
+                RESOURCES,
+                runtime.join("vm-1/qmp.sock").to_str().unwrap(),
+                &QemuBindings {
+                    storage: &storage,
+                    vhost_user_devices: &vhost_user_devices,
+                    devices: &devices,
+                    inherited_disks: &disks,
+                    ..QemuBindings::default()
+                },
+                firmware,
+            )
+            .unwrap();
+            let text = std::fs::read_to_string(&recorded).unwrap();
+            assert_eq!(text.lines().collect::<Vec<_>>(), expected);
+            std::fs::remove_file(&recorded).unwrap();
+        };
+        // The setting outlives a start, and `None` restores the default firmware.
+        assert_launched_with(&mut backend, Some(&firmware));
+        assert_launched_with(&mut backend, Some(&firmware));
+        backend.set_firmware(1, None).unwrap();
+        assert_launched_with(&mut backend, None);
+    }
+
+    #[test]
     fn real_guest_boots_read_only_and_writes_through_inherited_descriptors() {
         let binary = std::env::var_os("FOLE_QEMU_BINARY").map(PathBuf::from);
         let fork = std::env::var_os("FOLE_QEMU_FORK_BINARY").map(PathBuf::from);
