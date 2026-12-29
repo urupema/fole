@@ -210,7 +210,7 @@ a VM whose device is demanded or in host use. Demands are lost on restart.
 
 The next slice added a QEMU step toward the provider adapter.
 
-## Current slice — QEMU vhost-user devices and confirmed unplug
+## Previous slice — QEMU vhost-user devices and confirmed unplug
 
 Contract: a VM may be configured with vhost-user PCI devices, each matching one
 persisted `DeviceAssignment` on inventory ID and guest ID. Any other non-empty
@@ -261,5 +261,68 @@ change the ledger or persisted assignments. The backend process can access all
 guest RAM. No physical GPU or full guest operating system was tested. Removal
 that completes while no QMP session is attached cannot be confirmed.
 
-Next: integrate preemption with the manager, supervise backend processes, and
-define the evidence needed to confirm quiescence. Phase 8 remains in progress.
+The next slice integrated preemption with the manager.
+
+## Current slice — manager integration of device preemption
+
+Contract: `HypervisorManager` can share an `Arc<Mutex<DeviceAssignmentLedger>>`.
+A VM with device assignments then starts only if every device is known, Ready,
+owned by that VM, and free of host demands. The lock is held from that check until
+`VmBackend::start` returns. Poisoning rejects the start before reservation, saved
+intent, or backend effects. Behavior without a ledger is unchanged.
+`with_store_and_device_ledger` installs the ledger before recovery and immediately
+stops live device VMs it does not grant. `set_device_ledger` is refused while a
+device VM is active. The manager never assigns, releases, or confirms devices.
+
+Files: `src/manager.rs` (setter, recovery constructor, start gate),
+`src/device.rs` (crate-private check, sharing the readiness and demand rules with
+`assign`), and new `tests/manager_preemption_contract.rs`. No dependency was
+added. `DeviceAssignmentError::NotOwnedByVm`,
+`DeviceAssignmentError::GuestIdentityMismatch`, and
+`HypervisorError::DeviceLedgerPoisoned` are new, so exhaustive matches in
+consumers need new arms.
+
+Decisions: the ledger check follows the consumer admission policy, so a policy may
+lock the ledger itself. During recovery a poisoned ledger stops the live device
+VM instead of returning an error, because an error would leave it running
+unchecked. VMs without device assignments never use the ledger.
+
+RED: `cargo test --locked --offline --test manager_preemption_contract` first
+failed to compile because the API did not exist. With logic-free stubs, 9 of 15
+tests failed. The other six preserve behavior that already held: no ledger, VMs
+without devices, granted recovery, and a policy that locks the ledger. Six
+temporary defects showed that those six, and the lock-scope test, can fail: early
+lock release, gating VMs without devices, late installation during recovery,
+locking before the policy, rejecting when no ledger is configured, and rejecting
+granted VMs during recovery. All were reverted.
+
+GREEN: all 17 tests pass. A follow-up audit added two tests for exact guest
+identity matching during start and recovery. The full suite with system QEMU
+11.1.4 and the QEMU fork binary (`FOLE_QEMU_BINARY` and
+`FOLE_QEMU_FORK_BINARY`) passed 212 tests, up from 195, and the fork unplug test
+ran without skipping. Also passed
+`cargo fmt --check`, `cargo check --locked --offline --all-targets`,
+`cargo clippy --locked --offline --all-targets -- -D warnings`,
+`cargo doc --locked --offline --no-deps`,
+`cargo package --locked --offline --allow-dirty`, `git diff --check`, and the AICP
+checker.
+
+Consumer responsibilities: keep ledger ownership in step with manager metadata;
+never lock the ledger from a backend or store, or while calling `start`; take
+`Instant::now` after acquiring the lock for a demand; keep polling demands for
+running VMs, because `reconcile` does not consult the ledger.
+
+Restart responsibilities: the ledger is not persisted. Rebuild its inventory from
+current health, assign each device to its recorded VM, and repeat demands that are
+still needed before calling the recovery constructor. A device already demanded
+at that point causes an immediate stop without checkpoint grace. If the
+constructor returns an error, recovery may be incomplete and VMs may still be
+running. Retry stops left in `Stopping`. The full order is in
+`docs/architecture.md`, phase 8.
+
+Limit: tested with a fake backend and no hardware. A VM stop or `DEVICE_DELETED`
+is still not evidence of GPU quiescence. The ledger is in-memory, and a demanded
+device discovered during recovery causes immediate stop without checkpoint grace.
+
+Next: supervise backend processes and define the evidence needed to confirm
+quiescence. Phase 8 remains in progress.

@@ -92,8 +92,24 @@ and host use stays blocked until the provider confirms that the device is
 quiesced. This state is in memory and the ledger trusts, but cannot verify, the
 provider's confirmation. It does not checkpoint a guest, stop a VM, detach or
 reset a device, clear GPU memory, or make an assignment safe. Consumers must
-integrate those operations and prevent manager starts while a device is
-demanded or in host use.
+integrate those operations.
+
+Share the ledger with the manager as an `Arc<Mutex<DeviceAssignmentLedger>>` to
+block starts while a device is demanded or in host use. Without a configured
+ledger, the manager does not check device readiness, ownership, or demands.
+
+- `HypervisorManager::set_device_ledger` gates every later start of a VM that has
+  device assignments. Each device must be known, `Ready`, owned by that VM, and
+  free of host demands. It is refused while such a VM is active.
+- `HypervisorManager::with_store_and_device_ledger` restores durable state with
+  the ledger in place. A live VM with devices that the ledger does not grant is
+  stopped immediately. The ledger is not persisted, so rebuild its inventory,
+  ownership, and any outstanding demands first.
+
+The manager holds the ledger lock until the backend start returns, so a host
+demand waits for a start in progress. A poisoned lock rejects those starts. The
+manager never assigns, releases, or confirms devices. See
+[phase 8](docs/architecture.md) for the full consumer responsibilities.
 
 The manager persists device assignment metadata and asks the backend to
 validate it before start and during recovery. By default QEMU rejects non-empty

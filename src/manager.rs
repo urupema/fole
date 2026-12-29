@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use crate::{
     authorization::{AuthorizationDecision, CredentialInvalidator, RuntimeAuthorizationController},
     capabilities::IsolationProfile,
-    device::{validate_device_assignments, DeviceAssignment, DeviceAssignmentError},
+    device::{
+        validate_device_assignments, DeviceAssignment, DeviceAssignmentError,
+        DeviceAssignmentLedger,
+    },
     lifecycle::{transition, LifecycleError, VmEvent, VmState},
     network::{validate_network_attachments, NetworkAttachment, NetworkAttachmentError},
     persistence::{ManagerSnapshot, ManagerStore, StoreError, VmSnapshot},
@@ -137,8 +143,11 @@ pub enum HypervisorError {
     NetworkBusy { vm_id: u64, state: VmState },
     /// The VM does not have the requested guest network device attached.
     UnknownNetworkDevice { vm_id: u64, device_id: String },
-    /// Device assignment identities are invalid.
+    /// Device assignment identities are invalid, or the configured device
+    /// ledger does not grant a device to the VM.
     DeviceAssignment(DeviceAssignmentError),
+    /// A panic while the device ledger was locked left its state untrusted.
+    DeviceLedgerPoisoned,
     /// The backend cannot provide the requested device assignments.
     DeviceBackend(String),
     /// Device configuration can only change while a VM is stopped.
@@ -211,6 +220,7 @@ pub struct HypervisorManager<B> {
     vms: BTreeMap<u64, ManagedVm>,
     store: Option<Box<dyn ManagerStore>>,
     admission_policy: Option<Box<dyn VmAdmissionPolicy>>,
+    device_ledger: Option<Arc<Mutex<DeviceAssignmentLedger>>>,
 }
 
 impl<B: VmBackend> HypervisorManager<B> {
@@ -222,7 +232,42 @@ impl<B: VmBackend> HypervisorManager<B> {
             vms: BTreeMap::new(),
             store: None,
             admission_policy: None,
+            device_ledger: None,
         }
+    }
+
+    /// Installs the device ledger that gates every later start of a VM with
+    /// device assignments.
+    ///
+    /// Such a start then requires every assigned device to be known, Ready, owned
+    /// by that VM, and free of host demands. The manager only reads the ledger: it
+    /// never assigns or releases devices, and a VM stop or a confirmed QEMU unplug
+    /// does not confirm quiescence. VMs without device assignments are not gated.
+    ///
+    /// The manager holds the ledger lock while it saves start intent and until
+    /// [`VmBackend::start`] returns, so a concurrent host demand waits for the
+    /// start to finish. The backend and the store must not lock the same ledger.
+    /// If the lock is poisoned, starts fail with
+    /// [`HypervisorError::DeviceLedgerPoisoned`].
+    ///
+    /// Returns [`HypervisorError::DeviceBusy`] and keeps the previous
+    /// configuration if a VM with device assignments is already active. Use
+    /// [`Self::with_store_and_device_ledger`] to recover active VMs.
+    pub fn set_device_ledger(
+        &mut self,
+        ledger: Arc<Mutex<DeviceAssignmentLedger>>,
+    ) -> Result<(), HypervisorError> {
+        if let Some((vm_id, vm)) = self.vms.iter().find(|(_, vm)| {
+            !vm.device_assignments.is_empty()
+                && !matches!(vm.state, VmState::Stopped | VmState::Failed)
+        }) {
+            return Err(HypervisorError::DeviceBusy {
+                vm_id: *vm_id,
+                state: vm.state,
+            });
+        }
+        self.device_ledger = Some(ledger);
+        Ok(())
     }
 
     /// Installs or clears the consumer-defined start admission policy.
@@ -240,10 +285,40 @@ impl<B: VmBackend> HypervisorManager<B> {
     pub fn with_store(
         backend: B,
         resources: ResourceLedger,
+        store: Box<dyn ManagerStore>,
+    ) -> Result<Self, HypervisorError> {
+        Self::recover(Self::new(backend, resources), store)
+    }
+
+    /// Restores a manager as [`Self::with_store`] does, with a device ledger
+    /// installed before any active record is reconciled.
+    ///
+    /// A live VM with device assignments is kept only if the ledger grants every
+    /// device under the rules of [`Self::set_device_ledger`]. Otherwise, including
+    /// when the ledger lock is poisoned, it is stopped immediately without a
+    /// checkpoint period. An unconfirmed stop leaves the VM `Stopping` with its
+    /// resources reserved so it can be retried.
+    ///
+    /// The ledger is not persisted. Before calling this, rebuild its inventory
+    /// from current observations, assign each device to its recorded VM, and
+    /// repeat any host demand that is still needed. The recovery stop does not
+    /// release ledger ownership or confirm quiescence.
+    pub fn with_store_and_device_ledger(
+        backend: B,
+        resources: ResourceLedger,
+        store: Box<dyn ManagerStore>,
+        ledger: Arc<Mutex<DeviceAssignmentLedger>>,
+    ) -> Result<Self, HypervisorError> {
+        let mut manager = Self::new(backend, resources);
+        manager.device_ledger = Some(ledger);
+        Self::recover(manager, store)
+    }
+
+    fn recover(
+        mut manager: Self,
         mut store: Box<dyn ManagerStore>,
     ) -> Result<Self, HypervisorError> {
         let snapshot = store.load().map_err(store_error)?;
-        let mut manager = Self::new(backend, resources);
         manager.store = Some(store);
         let Some(snapshot) = snapshot else {
             return Ok(manager);
@@ -259,20 +334,7 @@ impl<B: VmBackend> HypervisorManager<B> {
                         .check_running(persisted.vm_id)
                         .map_err(HypervisorError::Backend)?
                     {
-                        let supported = manager.backend.validate_profile(persisted.profile).is_ok()
-                            && manager
-                                .backend
-                                .validate_storage(persisted.vm_id, &persisted.storage_attachments)
-                                .is_ok()
-                            && manager
-                                .backend
-                                .validate_network(persisted.vm_id, &persisted.network_attachments)
-                                .is_ok()
-                            && manager
-                                .backend
-                                .validate_devices(persisted.vm_id, &persisted.device_assignments)
-                                .is_ok();
-                        match supported {
+                        match manager.can_keep_running(persisted) {
                             true => VmState::Running,
                             false => match manager.backend.stop_immediately(persisted.vm_id) {
                                 Ok(()) => VmState::Failed,
@@ -289,19 +351,7 @@ impl<B: VmBackend> HypervisorManager<B> {
                         .check_running(persisted.vm_id)
                         .map_err(HypervisorError::Backend)?
                     {
-                        if (manager.backend.validate_profile(persisted.profile).is_err()
-                            || manager
-                                .backend
-                                .validate_storage(persisted.vm_id, &persisted.storage_attachments)
-                                .is_err()
-                            || manager
-                                .backend
-                                .validate_network(persisted.vm_id, &persisted.network_attachments)
-                                .is_err()
-                            || manager
-                                .backend
-                                .validate_devices(persisted.vm_id, &persisted.device_assignments)
-                                .is_err())
+                        if !manager.can_keep_running(persisted)
                             && manager.backend.stop_immediately(persisted.vm_id).is_ok()
                         {
                             VmState::Failed
@@ -336,6 +386,29 @@ impl<B: VmBackend> HypervisorManager<B> {
             manager.persist()?;
         }
         Ok(manager)
+    }
+
+    /// Reports whether a live persisted VM still has the support it needs.
+    fn can_keep_running(&self, vm: &VmSnapshot) -> bool {
+        self.backend.validate_profile(vm.profile).is_ok()
+            && self
+                .backend
+                .validate_storage(vm.vm_id, &vm.storage_attachments)
+                .is_ok()
+            && self
+                .backend
+                .validate_network(vm.vm_id, &vm.network_attachments)
+                .is_ok()
+            && self
+                .backend
+                .validate_devices(vm.vm_id, &vm.device_assignments)
+                .is_ok()
+            && admit_devices(
+                self.device_ledger.as_deref(),
+                vm.vm_id,
+                &vm.device_assignments,
+            )
+            .is_ok()
     }
 
     /// Registers a valid VM configuration without reserving host resources.
@@ -652,6 +725,11 @@ impl<B: VmBackend> HypervisorManager<B> {
                 .admit(vm_id, config, profile)
                 .map_err(HypervisorError::Admission)?;
         }
+        // Held until the backend start returns, so no host demand can be accepted
+        // between this check and the VM owning its devices. Taken after the
+        // admission policy, which may lock the ledger itself.
+        let device_ledger = self.device_ledger.clone();
+        let device_guard = admit_devices(device_ledger.as_deref(), vm_id, &devices)?;
         self.resources
             .reserve(vm_id, config)
             .map_err(HypervisorError::Reservation)?;
@@ -664,10 +742,11 @@ impl<B: VmBackend> HypervisorManager<B> {
             return Err(error);
         }
 
-        match self
+        let started = self
             .backend
-            .start(vm_id, config, profile, &storage, &networks, &devices)
-        {
+            .start(vm_id, config, profile, &storage, &networks, &devices);
+        drop(device_guard);
+        match started {
             Ok(()) => {
                 let running =
                     transition(next, VmEvent::Started).map_err(HypervisorError::Lifecycle)?;
@@ -990,6 +1069,26 @@ impl<B: VmBackend> HypervisorManager<B> {
         }
         Ok(())
     }
+}
+
+/// Checks a VM's devices against the ledger and returns the lock still held.
+///
+/// Returns `None` when no ledger is configured or the VM has no devices.
+fn admit_devices<'a>(
+    ledger: Option<&'a Mutex<DeviceAssignmentLedger>>,
+    vm_id: u64,
+    devices: &[DeviceAssignment],
+) -> Result<Option<MutexGuard<'a, DeviceAssignmentLedger>>, HypervisorError> {
+    let Some(ledger) = ledger.filter(|_| !devices.is_empty()) else {
+        return Ok(None);
+    };
+    let guard = ledger
+        .lock()
+        .map_err(|_| HypervisorError::DeviceLedgerPoisoned)?;
+    guard
+        .check_vm_may_use(vm_id, devices)
+        .map_err(HypervisorError::DeviceAssignment)?;
+    Ok(Some(guard))
 }
 
 fn store_error(error: StoreError) -> HypervisorError {

@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    rc::Rc,
+    sync::{Arc, Mutex, TryLockError},
+    time::{Duration, Instant},
+};
+
+use fole::{
+    capabilities::IsolationProfile,
+    device::{
+        DeviceAssignment, DeviceAssignmentError, DeviceAssignmentLedger, DeviceDescriptor,
+        DeviceHealth,
+    },
+    lifecycle::VmState,
+    manager::{HypervisorError, HypervisorManager, VmAdmissionPolicy, VmBackend},
+    network::NetworkAttachment,
+    persistence::{ManagerSnapshot, ManagerStore, StoreError, VmSnapshot},
+    reservation::ResourceLedger,
+    storage::StorageAttachment,
+    VmConfig,
+};
+
+const VM: u64 = 12;
+const OTHER_VM: u64 = 13;
+const CAPACITY: VmConfig = VmConfig {
+    vcpus: 2,
+    memory_mib: 1024,
+};
+const REQUEST: VmConfig = VmConfig {
+    vcpus: 1,
+    memory_mib: 512,
+};
+
+type SharedLedger = Arc<Mutex<DeviceAssignmentLedger>>;
+
+#[derive(Clone, Default)]
+struct Store {
+    snapshot: Rc<RefCell<Option<ManagerSnapshot>>>,
+    saves: Rc<RefCell<usize>>,
+}
+
+impl ManagerStore for Store {
+    fn load(&mut self) -> Result<Option<ManagerSnapshot>, StoreError> {
+        Ok(self.snapshot.borrow().clone())
+    }
+
+    fn save(&mut self, snapshot: &ManagerSnapshot) -> Result<(), StoreError> {
+        *self.snapshot.borrow_mut() = Some(snapshot.clone());
+        *self.saves.borrow_mut() += 1;
+        Ok(())
+    }
+}
+
+/// Supports every device, so only the ledger can reject an assignment.
+#[derive(Default)]
+struct Backend {
+    active: BTreeSet<u64>,
+    starts: usize,
+    immediate_stops: usize,
+    fail_start: bool,
+    fail_stop: bool,
+    /// Ledger that `start` probes in place of a concurrent host demand.
+    probe: Option<SharedLedger>,
+    demand_blocked_during_start: Option<bool>,
+}
+
+impl VmBackend for Backend {
+    fn validate_devices(&self, _vm_id: u64, _devices: &[DeviceAssignment]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn start(
+        &mut self,
+        vm_id: u64,
+        _config: VmConfig,
+        _profile: IsolationProfile,
+        _storage: &[StorageAttachment],
+        _networks: &[NetworkAttachment],
+        _devices: &[DeviceAssignment],
+    ) -> Result<(), String> {
+        self.starts += 1;
+        self.demand_blocked_during_start = self
+            .probe
+            .as_ref()
+            .map(|ledger| matches!(ledger.try_lock(), Err(TryLockError::WouldBlock)));
+        if self.fail_start {
+            return Err("injected start failure".into());
+        }
+        self.active.insert(vm_id);
+        Ok(())
+    }
+
+    fn stop(&mut self, vm_id: u64) -> Result<(), String> {
+        if self.fail_stop {
+            return Err("injected stop failure".into());
+        }
+        self.active.remove(&vm_id);
+        Ok(())
+    }
+
+    fn stop_immediately(&mut self, vm_id: u64) -> Result<(), String> {
+        self.immediate_stops += 1;
+        self.stop(vm_id)
+    }
+
+    fn check_running(&mut self, vm_id: u64) -> Result<bool, String> {
+        Ok(self.active.contains(&vm_id))
+    }
+}
+
+fn assignment(device_id: &str) -> DeviceAssignment {
+    DeviceAssignment {
+        device_id: device_id.into(),
+        guest_device_id: format!("guest-{device_id}"),
+    }
+}
+
+/// `gpu0` and `gpu1` are Ready and owned by `VM`.
+fn owned_ledger() -> SharedLedger {
+    let mut ledger = DeviceAssignmentLedger::new(
+        ["gpu0", "gpu1"]
+            .map(|device_id| DeviceDescriptor {
+                device_id: device_id.into(),
+                health: DeviceHealth::Ready,
+            })
+            .into(),
+    )
+    .unwrap();
+    ledger
+        .assign(VM, vec![assignment("gpu0"), assignment("gpu1")])
+        .unwrap();
+    Arc::new(Mutex::new(ledger))
+}
+
+fn demand(ledger: &SharedLedger, device_id: &str) {
+    ledger
+        .lock()
+        .unwrap()
+        .demand_for_host(device_id, Duration::from_secs(5), Instant::now())
+        .unwrap();
+}
+
+fn poison(ledger: &SharedLedger) {
+    let ledger = Arc::clone(ledger);
+    std::thread::spawn(move || {
+        let _guard = ledger.lock().unwrap();
+        panic!("poison the device ledger");
+    })
+    .join()
+    .unwrap_err();
+}
+
+/// Every state the ledger can hold that must keep `VM` from using `gpu1`.
+fn rejected_ledgers() -> Vec<(&'static str, SharedLedger, HypervisorError)> {
+    let unknown = Arc::new(Mutex::new(
+        DeviceAssignmentLedger::new(vec![DeviceDescriptor {
+            device_id: "gpu0".into(),
+            health: DeviceHealth::Ready,
+        }])
+        .unwrap(),
+    ));
+    unknown
+        .lock()
+        .unwrap()
+        .assign(VM, vec![assignment("gpu0")])
+        .unwrap();
+
+    let faulted = owned_ledger();
+    faulted
+        .lock()
+        .unwrap()
+        .set_health("gpu1", DeviceHealth::Faulted)
+        .unwrap();
+
+    let unowned = owned_ledger();
+    {
+        let mut ledger = unowned.lock().unwrap();
+        ledger.release(VM).unwrap();
+        ledger.assign(VM, vec![assignment("gpu0")]).unwrap();
+    }
+
+    let foreign = owned_ledger();
+    {
+        let mut ledger = foreign.lock().unwrap();
+        ledger.release(VM).unwrap();
+        ledger.assign(VM, vec![assignment("gpu0")]).unwrap();
+        ledger.assign(OTHER_VM, vec![assignment("gpu1")]).unwrap();
+    }
+
+    let demanded = owned_ledger();
+    demand(&demanded, "gpu1");
+
+    let host_ready = owned_ledger();
+    {
+        let mut ledger = host_ready.lock().unwrap();
+        let demand = ledger
+            .demand_for_host("gpu1", Duration::ZERO, Instant::now())
+            .unwrap();
+        ledger.confirm_quiesced("gpu1", VM, demand.id).unwrap();
+    }
+
+    let poisoned = owned_ledger();
+    poison(&poisoned);
+
+    let rejected = HypervisorError::DeviceAssignment;
+    vec![
+        (
+            "unknown",
+            unknown,
+            rejected(DeviceAssignmentError::UnknownDevice("gpu1".into())),
+        ),
+        (
+            "faulted",
+            faulted,
+            rejected(DeviceAssignmentError::DeviceNotReady {
+                device_id: "gpu1".into(),
+                health: DeviceHealth::Faulted,
+            }),
+        ),
+        (
+            "unowned",
+            unowned,
+            rejected(DeviceAssignmentError::NotOwnedByVm {
+                device_id: "gpu1".into(),
+                vm_id: VM,
+                owner_vm_id: None,
+            }),
+        ),
+        (
+            "owned by another VM",
+            foreign,
+            rejected(DeviceAssignmentError::NotOwnedByVm {
+                device_id: "gpu1".into(),
+                vm_id: VM,
+                owner_vm_id: Some(OTHER_VM),
+            }),
+        ),
+        (
+            "demanded",
+            demanded,
+            rejected(DeviceAssignmentError::ReservedForHost("gpu1".into())),
+        ),
+        (
+            "in host use",
+            host_ready,
+            rejected(DeviceAssignmentError::ReservedForHost("gpu1".into())),
+        ),
+        ("poisoned", poisoned, HypervisorError::DeviceLedgerPoisoned),
+    ]
+}
+
+/// `VM` has both devices configured; `OTHER_VM` has none.
+fn register_vms(manager: &mut HypervisorManager<Backend>) {
+    manager.register(VM, REQUEST).unwrap();
+    manager.register(OTHER_VM, REQUEST).unwrap();
+    manager
+        .set_device_assignments(VM, vec![assignment("gpu0"), assignment("gpu1")])
+        .unwrap();
+}
+
+fn manager(backend: Backend) -> HypervisorManager<Backend> {
+    let mut manager = HypervisorManager::new(backend, ResourceLedger::new(CAPACITY));
+    register_vms(&mut manager);
+    manager
+}
+
+fn persisted(state: VmState, devices: Vec<DeviceAssignment>) -> Store {
+    let store = Store::default();
+    *store.snapshot.borrow_mut() = Some(ManagerSnapshot {
+        vms: vec![VmSnapshot {
+            vm_id: VM,
+            config: REQUEST,
+            profile: IsolationProfile::Standard,
+            state,
+            storage_attachments: Vec::new(),
+            network_attachments: Vec::new(),
+            device_assignments: devices,
+        }],
+    });
+    store
+}
+
+fn live_backend() -> Backend {
+    Backend {
+        active: BTreeSet::from([VM]),
+        ..Backend::default()
+    }
+}
+
+fn recover(backend: Backend, store: &Store, ledger: &SharedLedger) -> HypervisorManager<Backend> {
+    HypervisorManager::with_store_and_device_ledger(
+        backend,
+        ResourceLedger::new(CAPACITY),
+        Box::new(store.clone()),
+        Arc::clone(ledger),
+    )
+    .unwrap()
+}
+
+fn persisted_state(store: &Store) -> VmState {
+    store.snapshot.borrow().as_ref().unwrap().vms[0].state
+}
+
+#[test]
+fn start_is_rejected_without_effects_unless_the_ledger_grants_every_device() {
+    for (case, ledger, expected) in rejected_ledgers() {
+        let store = Store::default();
+        let mut manager = recover(Backend::default(), &store, &ledger);
+        register_vms(&mut manager);
+        let saves = *store.saves.borrow();
+
+        assert_eq!(manager.start(VM), Err(expected), "{case}");
+
+        assert_eq!(manager.state(VM), Some(VmState::Stopped), "{case}");
+        assert_eq!(manager.resources().available(), CAPACITY, "{case}");
+        assert_eq!(manager.backend().starts, 0, "{case}");
+        assert_eq!(*store.saves.borrow(), saves, "{case}: no start intent");
+    }
+}
+
+#[test]
+fn start_requires_the_exact_guest_identity_recorded_in_the_ledger() {
+    let ledger = owned_ledger();
+    let mut manager = manager(Backend::default());
+    manager
+        .set_device_assignments(
+            VM,
+            vec![DeviceAssignment {
+                device_id: "gpu0".into(),
+                guest_device_id: "different-guest-id".into(),
+            }],
+        )
+        .unwrap();
+    manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+
+    assert_eq!(
+        manager.start(VM),
+        Err(HypervisorError::DeviceAssignment(
+            DeviceAssignmentError::GuestIdentityMismatch {
+                device_id: "gpu0".into(),
+                requested_guest_device_id: "different-guest-id".into(),
+                assigned_guest_device_id: "guest-gpu0".into(),
+            }
+        ))
+    );
+    assert_eq!(manager.backend().starts, 0);
+    assert_eq!(manager.resources().available(), CAPACITY);
+}
+
+#[test]
+fn host_demand_cannot_enter_the_ledger_until_backend_start_returns() {
+    for fail_start in [false, true] {
+        let ledger = owned_ledger();
+        let mut manager = manager(Backend {
+            fail_start,
+            probe: Some(Arc::clone(&ledger)),
+            ..Backend::default()
+        });
+        manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+
+        assert_eq!(manager.start(VM).is_err(), fail_start);
+
+        assert_eq!(manager.backend().demand_blocked_during_start, Some(true));
+        assert!(ledger.try_lock().is_ok(), "start must release the ledger");
+        demand(&ledger, "gpu0");
+    }
+}
+
+#[test]
+fn vm_without_devices_starts_regardless_of_the_ledger() {
+    let ledger = owned_ledger();
+    poison(&ledger);
+    let mut manager = manager(Backend::default());
+    manager.set_device_ledger(ledger).unwrap();
+
+    manager.start(OTHER_VM).unwrap();
+
+    assert_eq!(manager.state(OTHER_VM), Some(VmState::Running));
+}
+
+#[test]
+fn device_vm_starts_without_a_configured_ledger() {
+    let mut manager = manager(Backend::default());
+
+    manager.start(VM).unwrap();
+
+    assert_eq!(manager.state(VM), Some(VmState::Running));
+}
+
+#[test]
+fn admission_policy_may_lock_the_ledger() {
+    struct LedgerPolicy(SharedLedger);
+    impl VmAdmissionPolicy for LedgerPolicy {
+        fn admit(&mut self, _: u64, _: VmConfig, _: IsolationProfile) -> Result<(), String> {
+            self.0
+                .try_lock()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+    }
+    let ledger = owned_ledger();
+    let mut manager = manager(Backend::default());
+    manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+    manager.set_admission_policy(Some(Box::new(LedgerPolicy(ledger))));
+
+    manager.start(VM).unwrap();
+}
+
+#[test]
+fn vm_stop_neither_releases_devices_nor_confirms_quiescence() {
+    let ledger = owned_ledger();
+    let mut manager = manager(Backend::default());
+    manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+    manager.start(VM).unwrap();
+    demand(&ledger, "gpu0");
+
+    manager.stop_immediately(VM).unwrap();
+
+    {
+        let ledger = ledger.lock().unwrap();
+        assert_eq!(ledger.owner("gpu0"), Some(VM));
+        assert!(!ledger.is_host_ready("gpu0"));
+    }
+    assert_eq!(
+        manager.start(VM),
+        Err(HypervisorError::DeviceAssignment(
+            DeviceAssignmentError::ReservedForHost("gpu0".into())
+        ))
+    );
+}
+
+#[test]
+fn device_vm_can_restart_after_host_use_ends() {
+    let ledger = owned_ledger();
+    let mut manager = manager(Backend::default());
+    manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+    {
+        let mut ledger = ledger.lock().unwrap();
+        let demand = ledger
+            .demand_for_host("gpu0", Duration::ZERO, Instant::now())
+            .unwrap();
+        ledger.confirm_quiesced("gpu0", VM, demand.id).unwrap();
+    }
+    assert!(manager.start(VM).is_err());
+
+    ledger.lock().unwrap().end_host_use("gpu0").unwrap();
+
+    manager.start(VM).unwrap();
+}
+
+#[test]
+fn late_ledger_installation_is_rejected_while_a_device_vm_is_active() {
+    let mut manager = manager(Backend {
+        fail_stop: true,
+        ..Backend::default()
+    });
+    manager.start(VM).unwrap();
+    let ledger = owned_ledger();
+
+    for state in [VmState::Running, VmState::Stopping] {
+        assert_eq!(manager.state(VM), Some(state));
+        assert_eq!(
+            manager.set_device_ledger(Arc::clone(&ledger)),
+            Err(HypervisorError::DeviceBusy { vm_id: VM, state })
+        );
+        assert_eq!(Arc::strong_count(&ledger), 1, "ledger must not be kept");
+        // The injected failure leaves the VM in Stopping for the second pass.
+        manager.stop(VM).unwrap_err();
+    }
+
+    manager.backend_mut().fail_stop = false;
+    manager.stop(VM).unwrap();
+    manager.set_device_ledger(ledger).unwrap();
+}
+
+#[test]
+fn late_ledger_installation_ignores_active_vms_without_devices() {
+    let ledger = owned_ledger();
+    demand(&ledger, "gpu0");
+    let mut manager = manager(Backend::default());
+    manager.start(OTHER_VM).unwrap();
+
+    manager.set_device_ledger(ledger).unwrap();
+
+    assert_eq!(
+        manager.start(VM),
+        Err(HypervisorError::DeviceAssignment(
+            DeviceAssignmentError::ReservedForHost("gpu0".into())
+        ))
+    );
+}
+
+#[test]
+fn recovery_immediately_stops_live_device_vms_the_ledger_does_not_grant() {
+    for state in [VmState::Starting, VmState::Running, VmState::Stopping] {
+        for (case, ledger, _) in rejected_ledgers() {
+            let store = persisted(state, vec![assignment("gpu0"), assignment("gpu1")]);
+
+            let manager = recover(live_backend(), &store, &ledger);
+
+            assert_eq!(manager.state(VM), Some(VmState::Failed), "{state:?} {case}");
+            assert_eq!(manager.backend().immediate_stops, 1, "{state:?} {case}");
+            assert!(manager.backend().active.is_empty(), "{state:?} {case}");
+            assert_eq!(
+                manager.resources().available(),
+                CAPACITY,
+                "{state:?} {case}"
+            );
+            assert_eq!(persisted_state(&store), VmState::Failed, "{state:?} {case}");
+        }
+    }
+}
+
+#[test]
+fn recovery_keeps_control_when_a_rejected_device_vm_cannot_be_stopped() {
+    let ledger = owned_ledger();
+    demand(&ledger, "gpu0");
+    let store = persisted(VmState::Running, vec![assignment("gpu0")]);
+
+    let mut manager = recover(
+        Backend {
+            fail_stop: true,
+            ..live_backend()
+        },
+        &store,
+        &ledger,
+    );
+
+    assert_eq!(manager.state(VM), Some(VmState::Stopping));
+    assert_eq!(manager.resources().available(), REQUEST);
+    manager.backend_mut().fail_stop = false;
+    manager.stop_immediately(VM).unwrap();
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+    assert_eq!(manager.resources().available(), CAPACITY);
+}
+
+#[test]
+fn recovery_stop_neither_releases_devices_nor_confirms_quiescence() {
+    let ledger = owned_ledger();
+    demand(&ledger, "gpu0");
+    let store = persisted(VmState::Running, vec![assignment("gpu0")]);
+
+    let manager = recover(live_backend(), &store, &ledger);
+
+    assert_eq!(manager.backend().immediate_stops, 1);
+    let ledger = ledger.lock().unwrap();
+    assert_eq!(ledger.owner("gpu0"), Some(VM));
+    assert!(!ledger.is_host_ready("gpu0"));
+}
+
+#[test]
+fn recovery_preserves_active_device_vms_the_ledger_grants() {
+    for (persisted_as, recovered) in [
+        (VmState::Starting, VmState::Running),
+        (VmState::Running, VmState::Running),
+        (VmState::Stopping, VmState::Stopping),
+    ] {
+        let store = persisted(persisted_as, vec![assignment("gpu0")]);
+
+        let manager = recover(live_backend(), &store, &owned_ledger());
+
+        assert_eq!(manager.state(VM), Some(recovered));
+        assert_eq!(manager.backend().immediate_stops, 0);
+        assert_eq!(manager.resources().available(), REQUEST);
+    }
+}
+
+#[test]
+fn recovery_stops_live_vm_with_guest_identity_mismatch() {
+    let ledger = owned_ledger();
+    let store = persisted(
+        VmState::Running,
+        vec![DeviceAssignment {
+            device_id: "gpu0".into(),
+            guest_device_id: "unexpected-guest-id".into(),
+        }],
+    );
+
+    let manager = recover(live_backend(), &store, &ledger);
+
+    assert_eq!(manager.state(VM), Some(VmState::Failed));
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert!(manager.backend().active.is_empty());
+}
+
+#[test]
+fn recovery_preserves_active_vms_without_devices_when_the_ledger_is_poisoned() {
+    let ledger = owned_ledger();
+    poison(&ledger);
+    let store = persisted(VmState::Running, Vec::new());
+
+    let manager = recover(live_backend(), &store, &ledger);
+
+    assert_eq!(manager.state(VM), Some(VmState::Running));
+    assert_eq!(manager.backend().immediate_stops, 0);
+}
+
+#[test]
+fn recovery_without_a_ledger_keeps_supported_device_vms_running() {
+    let store = persisted(VmState::Running, vec![assignment("gpu0")]);
+
+    let manager = HypervisorManager::with_store(
+        live_backend(),
+        ResourceLedger::new(CAPACITY),
+        Box::new(store),
+    )
+    .unwrap();
+
+    assert_eq!(manager.state(VM), Some(VmState::Running));
+    assert_eq!(manager.backend().immediate_stops, 0);
+}

@@ -277,10 +277,62 @@ exit alone is not sufficient evidence.
 
 Consumers relay the checkpoint request, poll by the deadline, perform and retry
 the stop, and keep the host off the device until it is ready. The ledger has no
-timer, so late polling delays the stop. `HypervisorManager` does not consult the
-ledger: consumers must also prevent it from starting a VM whose device is
-demanded or in host use. Demands do not survive a process restart, after which
-consumers must treat the device state as unknown.
+timer, so late polling delays the stop. Demands do not survive a process restart,
+after which consumers must treat the device state as unknown.
+
+`HypervisorManager` can share the ledger as an
+`Arc<Mutex<DeviceAssignmentLedger>>`. Without one, it checks only the backend's
+device support, as before. With one, a VM that has device assignments starts only
+if every device is known, `Ready`, owned by that VM, and free of host demands. A
+demand blocks the start in every phase, including confirmed host use, until it
+is cancelled or `end_host_use` is called.
+
+- The check runs after the consumer admission policy and before resource
+  reservation, saved start intent, and backend effects. The manager keeps the
+  lock until `VmBackend::start` returns. A concurrent demand is therefore either
+  seen by the check or recorded after the start attempt has finished.
+- A poisoned lock rejects the start with `DeviceLedgerPoisoned`. VMs without
+  device assignments never use the ledger.
+- `set_device_ledger` is refused with `DeviceBusy` while a VM with device
+  assignments is starting, running, or stopping, because that VM was not checked.
+- `with_store_and_device_ledger` installs the ledger before reconciling stored
+  state. A live VM with device assignments that fails the check, or cannot be
+  checked because the lock is poisoned, is stopped immediately. It becomes
+  `Failed`, or stays `Stopping` with its resources reserved if the stop is not
+  confirmed.
+- The manager only reads the ledger. It never assigns, releases, or confirms a
+  device. A VM stop, a recovery stop, or QMP `DEVICE_DELETED` does not end a
+  demand or establish that a GPU is quiesced.
+- Each requested inventory device must retain the same guest device ID recorded
+  in the ledger. A mismatch rejects start and makes recovery stop the live VM.
+
+Consumers that share a ledger must:
+
+- assign devices in the ledger as well as in the manager's VM metadata, and
+  release them only when the VM no longer needs them. The manager verifies both
+  the inventory ID and the guest device ID for every requested assignment;
+- never lock the ledger from a `VmBackend` or `ManagerStore` implementation, or
+  start a VM while holding the lock. Either would deadlock. An admission policy
+  may lock it but must release it before returning;
+- read `Instant::now` after acquiring the lock for a demand, because waiting for
+  a start in progress would otherwise use up the checkpoint grace;
+- keep polling demands for running VMs. The ledger gates starts and recovery only,
+  and `HypervisorManager::reconcile` does not consult it.
+
+After a restart, consumers must, in this order:
+
+1. Rebuild the inventory from current health observations. Report a device whose
+   state cannot be established as `Unknown`, not `Ready`.
+2. Assign each `Ready` device to the VM recorded for it. A live VM is stopped if
+   any of its devices is missing, not `Ready`, or not assigned to it.
+3. Repeat any host demand that is still needed. Old demand identities are invalid.
+   A live VM with a demanded device is stopped without a checkpoint period. To
+   offer one, place the demand after recovery instead.
+4. Call `with_store_and_device_ledger`. If it returns an error, recovery may be
+   incomplete and VMs may still be running unchecked. Fix the cause and retry
+   before using any of the devices.
+5. Retry the stop of every VM left in `Stopping`, and establish quiescence through
+   the provider adapter before host use.
 
 The QEMU adapter implements one step toward a provider adapter: paravirtual
 vhost-user PCI devices and their runtime removal.
@@ -335,8 +387,9 @@ assignment, exclusivity, readiness, release, and ownership retention after a
 health change. `tests/device_preemption_contract.rs` covers grace limits, the
 deadline edge, repeated demands, mismatched and stale confirmations, the single
 stop action, cancellation, device independence, and reservation until host use
-ends. These tests use synthetic instants and no hardware. Remaining work includes
-manager integration of preemption, backend process supervision, a complete
+ends. `tests/manager_preemption_contract.rs` covers start admission, lock scope,
+poisoning, late installation, and recovery with a fake backend. These tests use
+no hardware. Remaining work includes backend process supervision, a complete
 provider adapter that can establish quiescence, reset and recovery, provider capability contracts, and scheduling. Hardware-specific claims
 require integration reports for each supported path.
 
@@ -369,7 +422,8 @@ hardware and software support evidence.
 The implemented foundation includes phases 1 and 2, admission plus local
 monotonic lease tracking and batch reconciliation from phase 4, the initial
 capability-validation contract from phase 3, and device ownership and preemption
-bookkeeping plus QEMU vhost-user launch and unplug from phase 8. It has no background polling,
+bookkeeping, manager start and recovery checks against the device ledger, plus QEMU
+vhost-user launch and unplug from phase 8. It has no background polling,
 durable lease provider, boot integration, KVM capability ioctl verification,
 capability attestation, gateway enforcement, physical device passthrough, GPU sharing,
 or confidential-memory launch implementation. Those boundaries remain explicit
