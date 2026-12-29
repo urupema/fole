@@ -162,10 +162,10 @@ backend sends QMP `quit` without the normal guest grace period and kills an
 owned child if it remains alive after one second. A detached process that
 ignores QMP cannot be force-killed by the current adapter.
 
-Still needed are a first-party polling scheduler, a durable lease source and
-stale-response policy, and a durable credential invalidation integration.
-Fole does not run a background monitor. A consumer must continue scheduling
-batch reconciliation during connectivity loss so an expired lease is enforced.
+Still needed are a durable lease source and stale-response policy, and a durable
+credential invalidation integration. Fole does not run a background monitor. A
+consumer must continue scheduling reconciliation during connectivity loss so an
+expired lease is enforced.
 The local host OS remains outside this library and can provide its own boot
 fallback.
 
@@ -173,6 +173,69 @@ Acceptance evidence includes tests for valid lease continuity, expiry at the
 monotonic deadline, missing, renewed, zero-duration, and unrepresentable leases, immediate revocation,
 credential invalidation ordering, controller failure, backend stop failure, and
 loss of connectivity until expiry.
+
+#### Decision: reconciliation scheduling belongs to the host
+
+Fole does not include a periodic authorization scheduler. The delay that matters
+runs from a lease deadline to a confirmed VM stop. A scheduler that owns neither
+the manager nor a runtime controls only how often it asks, so it cannot bound
+that delay:
+
+- **Access to the manager.** Reconciliation needs `&mut HypervisorManager`, and
+  so do `start` and `stop`. With QEMU, a start can hold it for five seconds or
+  more, and a graceful stop for the shutdown timeout (30 seconds by default)
+  plus up to about five seconds. A due check waits for that call to return.
+- **Threads.** `HypervisorManager` is not `Send`, because `ManagerStore` has no
+  `Send` bound. `CredentialInvalidator` has none either. A library thread would
+  need new public bounds and would impose a locking model on every consumer.
+- **Renewal.** A blocking loop on the caller's thread would hold `&mut` borrows
+  of the manager and the lease controller. The host could not call `grant_for`,
+  `revoke`, `start`, or `stop` while it ran.
+- **Unbounded calls.** `decision`, `invalidate`, `ManagerStore::save`, and
+  `VmBackend::stop_immediately` have no time limit in their contracts. A batch
+  runs them serially in VM ID order, so one slow VM delays all later ones.
+- **Failed stops.** If saving the stop intent fails, `stop_immediately` returns
+  before contacting the backend and the VM keeps running. A detached QEMU
+  process that ignores QMP cannot be killed by the adapter. More frequent
+  polling fixes neither.
+- **Process loss.** QEMU guests survive the manager process. No in-process timer
+  can enforce a deadline after that process exits or hangs.
+
+A helper that only reports whether an interval has elapsed would have the same
+limits and add nothing to the host's own timer.
+
+The host runtime must provide at least the following:
+
+1. **One owner.** Serialize all access to the manager, lease controller, and
+   credential invalidator. Do not hold that access while idle, so renewals and
+   revocations can proceed.
+2. **Timely wakeups.** Reconcile by the earliest deadline it granted, and
+   immediately after a revocation, a VM start, and recovery through `with_store`
+   or `with_store_and_device_ledger`. Neither start nor recovery consults the
+   authorization controller. After a restart, install fresh authenticated grants
+   first, because a missing lease stops the VM. Keep a periodic
+   `reconcile_all_authorization` as a fallback.
+3. **Due VMs first.** Call `reconcile_authorization` for VMs known to be due
+   before running a batch.
+4. **Bounded calls.** Put time limits on its controller, invalidator, store, and
+   backend. Keep long starts and graceful stops within the delay budget. Answer
+   `decision` from local state rather than a network request.
+5. **Retry and escalation.** Treat every error as unfinished, retry it, and
+   after a limit terminate the VM outside Fole, for example through its service
+   manager. Then call `reconcile` to update manager state.
+6. **Independent supervision.** Detect a dead or hung manager process and either
+   restart it or terminate its VMs within the same budget.
+7. **Suspend handling.** Rust does not specify whether `Instant` advances during
+   system suspend. Require fresh grants on resume, or supply a `LeaseClock` that
+   counts suspended time.
+
+The worst-case delay is then the sum of wakeup lateness, the wait for manager
+access, the calls made for VMs handled earlier, and the calls for the due VM. If
+those calls fail, add retries and escalation. Only the host can bound these
+terms, so Fole makes no numeric claim.
+
+Revisit this if Fole gains a component that owns the manager and its threads, or
+if stores, invalidators, and backends gain `Send` and deadline contracts.
 
 ### Phase 5 — host boot and operating-system preservation — planned
 

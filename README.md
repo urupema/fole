@@ -38,6 +38,9 @@ requires a fresh lease. Consumers must schedule `reconcile_all_authorization` or
 `reconcile_authorization` to enforce deadlines and authenticate lease grants
 before installing them. Unknown controller state triggers an immediate stop
 attempt, and batch reconciliation continues checking other VMs after failures.
+Fole has no built-in scheduler and does not bound the enforcement delay. The
+[architecture document](docs/architecture.md) lists what the host runtime must
+provide under phase 4.
 The QEMU adapter owns child processes, creates a private per-VM QMP socket,
 checks the QMP handshake, and starts headless guests. Normal stop first sends
 ACPI powerdown, waits for the configured grace period, then escalates to QMP

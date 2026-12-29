@@ -390,3 +390,46 @@ stored `Stopping` record is resolved by recovery or replaced by the next save.
 
 Next: supervise backend processes and define the evidence needed to confirm
 quiescence. Phase 8 remains in progress.
+
+## Current slice — authorization scheduling decision
+
+Question: can Fole offer a reusable periodic authorization scheduler without
+owning the manager, controller, or invalidator lifecycle, or a runtime executor?
+
+Decision: no. It could not bound the delay from a lease deadline to a confirmed
+stop, so no scheduler or timer helper was added. The reasons and the minimal host
+runtime contract are in `docs/architecture.md`, phase 4.
+
+Evidence:
+
+- `src/manager.rs`: start, stop, and reconciliation all need `&mut self`. The
+  batch is serial in VM ID order. `stop_immediately` returns before the backend
+  call when saving the stop intent fails.
+- `src/qemu/backend.rs`: start waits up to five seconds for QMP, plus any
+  connection attempt in progress. Graceful stop waits 30 seconds by default, then
+  up to about five more. A detached process that ignores QMP cannot be killed.
+- A temporary crate outside the repository, checked with `cargo check --offline`:
+  `HypervisorManager<QemuBackend>` failed a `Send` bound because of
+  `dyn ManagerStore` (E0277), and so did `dyn CredentialInvalidator` (E0277).
+  Calling `grant_for` while another thread borrowed the lease controller mutably
+  failed with E0499. `QemuBackend` and `LeaseAuthorizationController` are `Send`.
+
+RED and GREEN: not applicable. No behavior changed and no test was added. The
+compile failures above are design evidence, not a RED step.
+
+Files: `docs/architecture.md`, `README.md`, `.aicp`, and this record.
+
+Regression: `FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked
+--offline` passed 231 tests, with `FOLE_QEMU_FORK_BINARY` unset, so the fork
+unplug test did not exercise a fork build. Also passed `cargo fmt --check`,
+`cargo check --locked --offline --all-targets`,
+`cargo clippy --locked --offline --all-targets -- -D warnings`,
+`cargo doc --locked --offline --no-deps`, and `git diff --check`.
+No AICP checker was found locally; the manifest got only a quote, duplicate-ID,
+and single-header check.
+
+Limit: the host contract is documented, not implemented or tested here. The
+timings were read from the code, not measured.
+
+Next: a durable lease source and stale-response policy, and durable credential
+invalidation. Phase 4 remains in progress.
