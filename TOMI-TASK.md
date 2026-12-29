@@ -739,3 +739,27 @@ I checked the documentation and AICP against the implementation.
 `cargo doc --locked --offline --no-deps`, the AICP checker, and `git diff --check`
 passed. No behavior changed, so no RED/GREEN cycle applies. The experiment is an
 audit finding, not proof that every QEMU/storage path behaves identically.
+
+### Follow-up — literal QMP address paths
+
+Contract: the QEMU argument builder accepts only nonempty literal QMP paths
+without comma, equals, or control characters. QEMU's `unix:` address parser
+accepts option syntax such as `path=/socket`; allowing `=` could make the
+consumer's path check apply to a different location than QEMU uses.
+
+RED: after adding the `path=/tmp/qmp.sock` contract case,
+`cargo test --locked --test qemu_backend_contract
+rejects_invalid_machine_names_and_qmp_paths` exited 101. The builder returned
+`Ok` and generated `unix:path=/tmp/qmp.sock,server=on,wait=off`.
+
+GREEN: the same test passed after `build_arguments_inner` rejected `=` in the
+QMP path. The owner-VM launcher also rejects `=` before checking the filesystem
+path. Its integration regression test creates the misleading relative parent
+directory and confirms refusal before fake QEMU executes.
+
+The Claude Code Bridge review reported a real-QEMU repro in which a configured
+`path=` value selected a different socket path and removed an existing file.
+The review also claimed Fole device IDs must begin with a letter. Source review
+of the pinned Fole commit showed `validate_name` accepts any ASCII
+alphanumeric/`._-` character in the first position, so that finding did not
+justify changing the disk-config contract.

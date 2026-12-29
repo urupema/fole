@@ -367,7 +367,14 @@ fn build_arguments_inner(
     }
     validate_name(&launch.machine).map_err(|_| QemuConfigError::InvalidMachine)?;
     validate_name(&launch.cpu).map_err(|_| QemuConfigError::InvalidCpu)?;
-    if qmp_path.is_empty() || qmp_path.chars().any(|c| c == ',' || c.is_control()) {
+    // QEMU's `unix:` address parser also accepts option syntax such as
+    // `path=/socket`. Refuse '=' so the value remains the literal path that
+    // consumers validate before handing it to QEMU.
+    if qmp_path.is_empty()
+        || qmp_path
+            .chars()
+            .any(|character| character == ',' || character == '=' || character.is_control())
+    {
         return Err(QemuConfigError::InvalidQmpPath);
     }
     let mut ids = std::collections::BTreeSet::new();

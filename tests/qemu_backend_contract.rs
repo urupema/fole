@@ -311,17 +311,20 @@ fn rejects_invalid_machine_names_and_qmp_paths() {
     );
 
     launch.machine = "q35".into();
-    assert_eq!(
-        build_arguments(
-            &launch,
-            VmConfig {
-                vcpus: 1,
-                memory_mib: 1024
-            },
-            "/tmp/a,b.sock"
-        ),
-        Err(fole::qemu::QemuConfigError::InvalidQmpPath)
-    );
+    for path in ["/tmp/a,b.sock", "path=/tmp/qmp.sock"] {
+        assert_eq!(
+            build_arguments(
+                &launch,
+                VmConfig {
+                    vcpus: 1,
+                    memory_mib: 1024
+                },
+                path
+            ),
+            Err(fole::qemu::QemuConfigError::InvalidQmpPath),
+            "{path:?}"
+        );
+    }
 }
 
 #[test]
