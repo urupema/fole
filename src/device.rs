@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Consumer-reported device inventory and exclusive assignment contracts.
+//! Consumer-reported device inventory, exclusive assignment, and host-priority
+//! preemption contracts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 
 /// Consumer-reported operational health for one assignable device resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +62,8 @@ pub enum DeviceAssignmentError {
         /// Current VM owner.
         vm_id: u64,
     },
+    /// The host demanded the device and has not ended its use.
+    ReservedForHost(String),
     /// A guest device identity is duplicated in one assignment request.
     DuplicateGuestDevice(String),
     /// A VM must release its current assignment set before replacing it.
@@ -73,6 +79,74 @@ impl std::fmt::Display for DeviceAssignmentError {
 }
 
 impl std::error::Error for DeviceAssignmentError {}
+
+/// Longest checkpoint window a host demand may give a guest.
+pub const MAX_CHECKPOINT_GRACE: Duration = Duration::from_secs(5);
+
+/// Identifies one host demand so a late confirmation cannot satisfy a newer one.
+///
+/// Identities are unique within one ledger instance and are not persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostDemandId(u64);
+
+/// One accepted host demand for a device owned by a guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostDemand {
+    /// Identity the adapter must return when confirming quiescence.
+    pub id: HostDemandId,
+    /// VM that owned the device when the host first demanded it.
+    pub vm_id: u64,
+    /// Fixed monotonic instant at which the guest must be stopped.
+    pub deadline: Instant,
+}
+
+/// What the consumer must do next for one demanded device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreemptionAction {
+    /// The guest may still checkpoint. Poll again no later than the deadline.
+    AwaitCheckpoint {
+        /// Fixed monotonic deadline of the demand.
+        deadline: Instant,
+    },
+    /// Stop this VM now. Returned once per demand; the consumer owns retries.
+    StopGuest {
+        /// VM that must be stopped.
+        vm_id: u64,
+    },
+    /// The stop was already requested. The host must keep waiting for the adapter.
+    AwaitQuiescence,
+    /// The adapter confirmed that the host may use the device.
+    HostReady,
+}
+
+/// A preemption request violates the grace, identity, or ordering rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreemptionError {
+    /// The requested grace exceeds [`MAX_CHECKPOINT_GRACE`].
+    GraceTooLong(Duration),
+    /// The deadline cannot be represented by the monotonic clock.
+    DeadlineOutOfRange,
+    /// The device is absent from the consumer-owned inventory.
+    UnknownDevice(String),
+    /// No guest owns the device, so there is nothing to preempt.
+    DeviceNotAssigned(String),
+    /// The device has no host demand.
+    NoActiveDemand(String),
+    /// The confirmation names another VM or another demand.
+    ConfirmationMismatch(String),
+    /// The deadline passed, a stop was requested, or the host is already ready.
+    CancellationClosed(String),
+    /// Host use cannot end before the adapter confirmed quiescence.
+    HostNotReady(String),
+}
+
+impl std::fmt::Display for PreemptionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "device preemption failed: {self:?}")
+    }
+}
+
+impl std::error::Error for PreemptionError {}
 
 /// Validates assignment identities and uniqueness without consulting a host inventory.
 pub fn validate_device_assignments(
@@ -97,6 +171,19 @@ pub fn validate_device_assignments(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreemptionPhase {
+    Checkpointing,
+    StopRequested,
+    HostReady,
+}
+
+#[derive(Debug)]
+struct HostDemandRecord {
+    demand: HostDemand,
+    phase: PreemptionPhase,
+}
+
 /// Tracks consumer-reported inventory and exclusive ownership.
 ///
 /// The ledger trusts health observations supplied by its consumer. It does not
@@ -109,6 +196,8 @@ pub struct DeviceAssignmentLedger {
     inventory: BTreeMap<String, DeviceHealth>,
     owners: BTreeMap<String, u64>,
     assignments: BTreeMap<u64, Vec<DeviceAssignment>>,
+    host_demands: BTreeMap<String, HostDemandRecord>,
+    next_demand_id: u64,
 }
 
 impl DeviceAssignmentLedger {
@@ -174,6 +263,11 @@ impl DeviceAssignmentLedger {
                     vm_id: *vm_id,
                 });
             }
+            if self.host_demands.contains_key(&assignment.device_id) {
+                return Err(DeviceAssignmentError::ReservedForHost(
+                    assignment.device_id.clone(),
+                ));
+            }
         }
 
         if requested.is_empty() {
@@ -187,6 +281,9 @@ impl DeviceAssignmentLedger {
     }
 
     /// Releases every device currently owned by one VM.
+    ///
+    /// A device under host demand stays blocked from assignment, and release does
+    /// not confirm that it is quiesced.
     pub fn release(&mut self, vm_id: u64) -> Result<Vec<DeviceAssignment>, DeviceAssignmentError> {
         let assignments = self
             .assignments
@@ -206,6 +303,154 @@ impl DeviceAssignmentLedger {
     /// Returns one VM's device assignment set.
     pub fn assignments_for(&self, vm_id: u64) -> Option<&[DeviceAssignment]> {
         self.assignments.get(&vm_id).map(Vec::as_slice)
+    }
+}
+
+/// Host-priority preemption of guest-owned devices.
+///
+/// This is bookkeeping only. It never contacts a guest, VM, driver, or device.
+/// The consumer relays the checkpoint request, polls, and stops the guest. The
+/// provider adapter performs PCI detach or hot-unplug, driver handling, and
+/// device reset or memory clearing as its hardware requires, then confirms.
+/// The ledger trusts that confirmation and cannot verify it. No GPU memory
+/// confidentiality or hardware safety follows from [`PreemptionAction::HostReady`].
+///
+/// Callers supply `now` from [`Instant::now`] at the time of each call. Demands
+/// are held in memory only.
+impl DeviceAssignmentLedger {
+    /// Records that the host wants a device and fixes the checkpoint deadline.
+    ///
+    /// Repeating a demand returns the original one unchanged, whatever valid
+    /// grace is supplied. Until host use ends, the device cannot be assigned.
+    pub fn demand_for_host(
+        &mut self,
+        device_id: &str,
+        grace: Duration,
+        now: Instant,
+    ) -> Result<HostDemand, PreemptionError> {
+        if grace > MAX_CHECKPOINT_GRACE {
+            return Err(PreemptionError::GraceTooLong(grace));
+        }
+        if let Some(record) = self.host_demands.get(device_id) {
+            return Ok(record.demand);
+        }
+        if !self.inventory.contains_key(device_id) {
+            return Err(PreemptionError::UnknownDevice(device_id.to_owned()));
+        }
+        let vm_id = self
+            .owner(device_id)
+            .ok_or_else(|| PreemptionError::DeviceNotAssigned(device_id.to_owned()))?;
+        let demand = HostDemand {
+            id: HostDemandId(self.next_demand_id),
+            vm_id,
+            deadline: now
+                .checked_add(grace)
+                .ok_or(PreemptionError::DeadlineOutOfRange)?,
+        };
+        self.next_demand_id += 1;
+        self.host_demands.insert(
+            device_id.to_owned(),
+            HostDemandRecord {
+                demand,
+                phase: PreemptionPhase::Checkpointing,
+            },
+        );
+        Ok(demand)
+    }
+
+    /// Returns the next action for one demanded device.
+    ///
+    /// The first poll at or after the deadline returns
+    /// [`PreemptionAction::StopGuest`]; later polls do not repeat it. The ledger
+    /// has no timer, so the stop is only as timely as the consumer's polling.
+    pub fn poll_host_demand(
+        &mut self,
+        device_id: &str,
+        now: Instant,
+    ) -> Result<PreemptionAction, PreemptionError> {
+        let record = self.host_demand_mut(device_id)?;
+        let HostDemand {
+            vm_id, deadline, ..
+        } = record.demand;
+        Ok(match record.phase {
+            PreemptionPhase::Checkpointing if now < deadline => {
+                PreemptionAction::AwaitCheckpoint { deadline }
+            }
+            PreemptionPhase::Checkpointing => {
+                record.phase = PreemptionPhase::StopRequested;
+                PreemptionAction::StopGuest { vm_id }
+            }
+            PreemptionPhase::StopRequested => PreemptionAction::AwaitQuiescence,
+            PreemptionPhase::HostReady => PreemptionAction::HostReady,
+        })
+    }
+
+    /// Records the adapter's statement that the device is quiesced and safe for
+    /// host use.
+    ///
+    /// A guest checkpoint or VM exit alone is not sufficient grounds to call
+    /// this. Confirming during the grace period avoids the forced stop.
+    /// Repeating a matching confirmation has no further effect.
+    pub fn confirm_quiesced(
+        &mut self,
+        device_id: &str,
+        vm_id: u64,
+        demand_id: HostDemandId,
+    ) -> Result<(), PreemptionError> {
+        let record = self.host_demand_mut(device_id)?;
+        if record.demand.vm_id != vm_id || record.demand.id != demand_id {
+            return Err(PreemptionError::ConfirmationMismatch(device_id.to_owned()));
+        }
+        record.phase = PreemptionPhase::HostReady;
+        Ok(())
+    }
+
+    /// Withdraws a demand strictly before its deadline, leaving ownership as is.
+    ///
+    /// Refused once the forced stop is due, even if no poll has returned it yet,
+    /// and once the host is ready.
+    pub fn cancel_host_demand(
+        &mut self,
+        device_id: &str,
+        now: Instant,
+    ) -> Result<(), PreemptionError> {
+        let record = self.host_demand_mut(device_id)?;
+        if record.phase != PreemptionPhase::Checkpointing || now >= record.demand.deadline {
+            return Err(PreemptionError::CancellationClosed(device_id.to_owned()));
+        }
+        self.host_demands.remove(device_id);
+        Ok(())
+    }
+
+    /// Returns whether an adapter confirmed the current demand for host use.
+    ///
+    /// Unassigned devices without a demand return `false`: this reports only
+    /// grants made by the preemption protocol.
+    pub fn is_host_ready(&self, device_id: &str) -> bool {
+        self.host_demands
+            .get(device_id)
+            .is_some_and(|record| record.phase == PreemptionPhase::HostReady)
+    }
+
+    /// Ends confirmed host use and lifts the assignment block.
+    ///
+    /// Guest ownership is unchanged. The consumer must ensure that the host
+    /// stopped using the device before calling this.
+    pub fn end_host_use(&mut self, device_id: &str) -> Result<(), PreemptionError> {
+        if self.host_demand_mut(device_id)?.phase != PreemptionPhase::HostReady {
+            return Err(PreemptionError::HostNotReady(device_id.to_owned()));
+        }
+        self.host_demands.remove(device_id);
+        Ok(())
+    }
+
+    fn host_demand_mut(
+        &mut self,
+        device_id: &str,
+    ) -> Result<&mut HostDemandRecord, PreemptionError> {
+        self.host_demands
+            .get_mut(device_id)
+            .ok_or_else(|| PreemptionError::NoActiveDemand(device_id.to_owned()))
     }
 }
 

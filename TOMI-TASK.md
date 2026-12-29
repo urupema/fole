@@ -169,5 +169,44 @@ including all-or-nothing ownership, cross-VM uniqueness, unsupported-backend
 rejection, and v1-v4 state migration. Full repository validation is pending.
 
 Limit: no physical inventory discovery, IOMMU or driver setup, device reset,
-mediated GPU sharing, scheduling, preemption, or confidential GPU support is
-implemented.
+mediated GPU sharing, scheduling, or confidential GPU support is implemented.
+Preemption bookkeeping was added in the next slice.
+
+## Current slice — host-priority device preemption
+
+Contract: the host has priority for a guest-owned device. A demand gives the
+guest at most five seconds to checkpoint, on a fixed monotonic deadline that
+repeated demands cannot extend. At the deadline the consumer is told once to
+stop the guest. The host is ready only after an adapter confirms quiescence for
+the same device, VM, and demand. Cancellation is accepted only before the
+deadline. Demands on different devices are independent.
+
+Files: `src/device.rs` and `tests/device_preemption_contract.rs`. The state lives
+in `DeviceAssignmentLedger` because it owns device ownership and must block
+reassignment of a demanded device. This adds the public
+`DeviceAssignmentError::ReservedForHost` variant, so exhaustive matches in
+consumers need a new arm.
+
+RED: `cargo test --locked --offline --test device_preemption_contract` first
+failed to compile because the API did not exist (exit 101). With logic-free
+stubs, 14 of 16 tests then failed. The other two were the grace constant check
+and the early-confirmation test, whose expected value matched the stub's.
+
+GREEN: the same command passed all 16 tests. The device, manager, persistence,
+and QEMU regression suites passed.
+`FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64 cargo test --locked --offline`
+passed 161 tests, up from 145, including real QEMU lifecycle tests. Also passed
+`cargo fmt --check`, `cargo check --locked --offline --all-targets`,
+`cargo clippy --locked --offline --all-targets -- -D warnings`,
+`cargo doc --locked --offline --no-deps`,
+`cargo package --locked --offline --allow-dirty`, and `git diff --check`.
+
+Limit: this is in-memory bookkeeping tested without hardware. It provides no GPU
+memory confidentiality, driver reset, PCI detach, guest checkpointing, QEMU
+hot-unplug, or hardware safety. Those remain adapter responsibilities, and the
+ledger cannot verify an adapter's confirmation. Consumers must poll by the
+deadline, perform and retry the stop, and keep `HypervisorManager` from starting
+a VM whose device is demanded or in host use. Demands are lost on restart.
+
+Next: integrate preemption with the manager and a real provider adapter. Phase 8
+remains in progress.

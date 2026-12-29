@@ -244,15 +244,52 @@ currently rejects non-empty device assignments.
 
 Provider-created partitions may be represented by distinct inventory IDs when
 the provider exposes those resources. The ledger does not implement mediated
-sharing, simultaneous host use, GPU scheduling, preemption, or confidential GPU
-support. No device is inferred safe to share from its model or health status.
+sharing, simultaneous host use, GPU scheduling, or confidential GPU support. No
+device is inferred safe to share from its model or health status.
+
+The ledger also implements a host-priority preemption protocol for devices that
+a guest owns:
+
+1. `demand_for_host` fixes a monotonic checkpoint deadline of zero to five
+   seconds. A longer grace is rejected. Repeating the demand returns the
+   original identity and deadline, so it cannot extend the window.
+2. `poll_host_demand` reports that the guest may still checkpoint. At or after
+   the deadline it returns `StopGuest` once, then `AwaitQuiescence`.
+3. `cancel_host_demand` works only strictly before the deadline. It is refused
+   once the stop is due, even if no poll has observed the deadline yet.
+4. `confirm_quiesced` must name the device, the VM, and the demand identity. Only
+   a matching confirmation makes the host ready. Elapsed time, a stop request, and
+   ledger release never do. An adapter may confirm early and avoid the stop.
+5. `end_host_use` lifts the reservation. Until then the device cannot be
+   assigned, even if its previous owner released it.
+
+Each device has its own demand, and a demand for one does not change another.
+If one VM owns several demanded devices, each demand issues its own stop action,
+and stopping that VM necessarily affects all of its devices.
+
+This protocol is in-memory bookkeeping, not a hardware operation. It provides no
+GPU memory confidentiality, memory clearing, driver reset, PCI detach, guest
+checkpointing, QEMU hot-unplug, or hardware safety. Provider adapters own those
+operations and must confirm only after completing what their hardware requires.
+The ledger trusts the confirmation and cannot verify it. A guest checkpoint or VM
+exit alone is not sufficient evidence.
+
+Consumers relay the checkpoint request, poll by the deadline, perform and retry
+the stop, and keep the host off the device until it is ready. The ledger has no
+timer, so late polling delays the stop. `HypervisorManager` does not consult the
+ledger: consumers must also prevent it from starting a VM whose device is
+demanded or in host use. Demands do not survive a process restart, after which
+consumers must treat the device state as unknown.
 
 Acceptance evidence for this slice includes inventory validation, atomic
 assignment, exclusivity, readiness, release, and ownership retention after a
-health change. Remaining work includes backend lifecycle integration, reset and
-recovery, provider capability contracts, scheduling, and a configurable
-checkpoint deadline with timeout tests. Hardware-specific claims require
-integration reports for each supported path.
+health change. `tests/device_preemption_contract.rs` covers grace limits, the
+deadline edge, repeated demands, mismatched and stale confirmations, the single
+stop action, cancellation, device independence, and reservation until host use
+ends. These tests use synthetic instants and no hardware. Remaining work includes
+manager and backend integration of preemption, a real provider adapter, reset and
+recovery, provider capability contracts, and scheduling. Hardware-specific claims
+require integration reports for each supported path.
 
 ### Phase 9 — confidential execution and attestation — planned
 
@@ -281,9 +318,10 @@ hardware and software support evidence.
 ## Current implementation status
 
 The implemented foundation includes phases 1 and 2, admission plus local
-monotonic lease tracking and batch reconciliation from phase 4, and the initial
-capability-validation contract from phase 3. It has no background polling,
+monotonic lease tracking and batch reconciliation from phase 4, the initial
+capability-validation contract from phase 3, and device ownership and preemption
+bookkeeping from phase 8. It has no background polling,
 durable lease provider, boot integration, KVM capability ioctl verification,
-capability attestation, gateway enforcement, device assignment, GPU sharing,
+capability attestation, gateway enforcement, hardware device assignment, GPU sharing,
 or confidential-memory launch implementation. Those boundaries remain explicit
 until their contracts and hardware evidence are implemented.
