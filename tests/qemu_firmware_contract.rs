@@ -159,6 +159,8 @@ fn rejects_unsafe_firmware_paths_in_either_position() {
         "/fw/a\nb",
         "/fw/a\0b",
         "/fw/a\u{7f}",
+        "/fw/a\u{202e}b",
+        "/fw/a\u{2066}b",
         "/",
         "/fw/..",
     ]

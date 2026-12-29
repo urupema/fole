@@ -256,7 +256,7 @@ pub enum QemuConfigError {
     DuplicateVhostUserSocket(String),
     /// VirtIO ID and queue settings must be supplied together and be nonzero.
     InvalidVhostUserQueueConfig(String),
-    /// Firmware path is not absolute, printable UTF-8, or has no filename component.
+    /// Firmware path is not absolute UTF-8, contains control/bidi characters, or has no filename component.
     InvalidFirmwarePath(PathBuf),
     /// Firmware code and variables use the same path.
     SharedFirmwarePath(PathBuf),
@@ -659,9 +659,18 @@ fn firmware_path(path: &Path) -> Result<&str, QemuConfigError> {
         .filter(|text| {
             text.starts_with('/')
                 && path.file_name().is_some()
-                && !text.chars().any(char::is_control)
+                && !text.chars().any(is_unsafe_firmware_path_char)
         })
         .ok_or_else(|| QemuConfigError::InvalidFirmwarePath(path.to_owned()))
+}
+
+/// Reject terminal controls and Unicode direction controls that can disguise a path.
+fn is_unsafe_firmware_path_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 fn validate_storage_for_launch(

@@ -522,7 +522,7 @@ GREEN: a matching socket is now removed only if it also refuses connections. The
 first attempt probed before comparing identity, which sent a stray connection to
 replacement sockets and failed three existing tests. Identity is now compared first.
 
-The full suite, with both QEMU variables set as above, passed 246 tests. The
+The full suite, with both QEMU variables set as above, passed 285 tests. The
 library unit tests and QEMU backend suite then passed 60 repeated runs. The fmt,
 check, clippy, doc, package, and `git diff --check` gates listed above passed again.
 The local AICP checker was not rerun; manifest references were checked with a
@@ -771,7 +771,7 @@ Contract: `build_arguments_for_bindings_with_firmware` takes an optional
 and `build_arguments_for_bindings` delegates with `None`. With firmware, a
 read-only code drive (pflash unit 0) and a writable vars drive (unit 1) follow
 `-display none` and precede every disk and device. Paths that are not absolute,
-printable UTF-8, or have a filename component return `InvalidFirmwarePath`. Path
+UTF-8 without terminal-control or bidirectional-format characters, or have a filename component return `InvalidFirmwarePath`. Path
 strings that compare equal return `SharedFirmwarePath`. The builder does not check
 whether either file exists.
 

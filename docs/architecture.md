@@ -397,7 +397,7 @@ With firmware, two raw `if=pflash` drives follow the base machine options and
 precede all disks and devices: unit 0 is the code, read-only, and unit 1 is the
 variable store, writable. Explicit unit numbers fix which image is which.
 
-- Both paths must be absolute, printable UTF-8 and have a filename component. Fole
+- Both paths must be absolute, UTF-8 without terminal-control or bidirectional-format characters and have a filename component. Fole
   does not check whether either file exists. QEMU would read
   some relative names, such as `nbd:host`, as protocols. Commas are escaped.
 - The two paths must differ. This compares text and does not detect symbolic or
