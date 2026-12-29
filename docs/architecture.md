@@ -386,6 +386,34 @@ and failure-injection tests for persistence errors. Remaining work includes
 runtime volume ownership and locking contracts, snapshot operations, and
 backend-specific hotplug where supported.
 
+#### Optional x86 UEFI firmware
+
+`build_arguments_for_bindings_with_firmware` takes an optional
+`QemuFirmwareConfig` with a `code` and a `vars` path. `build_arguments_for_bindings`
+delegates to it with `None`. Without firmware the arguments are unchanged, and x86
+PC machines use QEMU's default legacy BIOS.
+
+With firmware, two raw `if=pflash` drives follow the base machine options and
+precede all disks and devices: unit 0 is the code, read-only, and unit 1 is the
+variable store, writable. Explicit unit numbers fix which image is which.
+
+- Both paths must be absolute, printable UTF-8 and have a filename component. Fole
+  does not check whether either file exists. QEMU would read
+  some relative names, such as `nbd:host`, as protocols. Commas are escaped.
+- The two paths must differ. This compares text and does not detect symbolic or
+  hard links to the same file.
+- Fole does not open, create, copy, or inspect the files, and does not check that
+  the machine type has parallel flash. QEMU reports those errors at launch.
+- The consumer supplies matching images, gives each VM its own `vars` file, and
+  keeps that file between launches.
+- **The variable store is not TPM protected.** It is an ordinary writable host
+  file, with no encryption, integrity check, or rollback protection. This is not
+  measured boot, and it is no evidence that Secure Boot is enforced.
+- `QemuBackend` has no firmware setting and still launches without it.
+
+`tests/qemu_firmware_contract.rs` covers the unchanged default, argument order,
+comma escaping, and refused paths.
+
 ### Phase 7 — network and gateway policy — in progress
 
 The manager now stores consumer-owned network IDs and guest interface IDs,

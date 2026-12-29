@@ -763,3 +763,33 @@ The review also claimed Fole device IDs must begin with a letter. Source review
 of the pinned Fole commit showed `validate_name` accepts any ASCII
 alphanumeric/`._-` character in the first position, so that finding did not
 justify changing the disk-config contract.
+
+## Current slice — optional x86 UEFI pflash firmware
+
+Contract: `build_arguments_for_bindings_with_firmware` takes an optional
+`QemuFirmwareConfig { code, vars }`. `None` gives exactly the previous arguments,
+and `build_arguments_for_bindings` delegates with `None`. With firmware, a
+read-only code drive (pflash unit 0) and a writable vars drive (unit 1) follow
+`-display none` and precede every disk and device. Paths that are not absolute,
+printable UTF-8, or have a filename component return `InvalidFirmwarePath`. Path
+strings that compare equal return `SharedFirmwarePath`. The builder does not check
+whether either file exists.
+
+Files: `src/qemu/mod.rs` and `tests/qemu_firmware_contract.rs`.
+
+RED: `cargo test --locked --offline --test qemu_firmware_contract` ran against a
+stub that ignored firmware. Four tests failed on their assertions. The legacy
+default test passed because it characterizes existing behavior.
+
+GREEN: all five tests passed after the implementation.
+
+Smoke: a manual TCG run of the system QEMU used the same two drive options, typed
+by hand, with the installed OVMF images and a temporary vars copy whose name
+contained a comma. QMP reported `pflash0` read-only and `pflash1` writable. OVMF
+reached its boot manager. The vars copy changed and the code image did not. This
+run is not automated.
+
+Limits: checks are textual, so links to one file are not detected. Machine support
+for pflash is left to QEMU. `QemuBackend` cannot launch with firmware yet. The vars
+file is an ordinary host file and is not TPM protected. The two new
+`QemuConfigError` variants break consumers that match the enum exhaustively.

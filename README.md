@@ -109,6 +109,13 @@ A consumer can fill in these values itself or pass a launcher's version 1 map,
 `RW`. The kind comes from the open descriptor. Fole does not read environment
 variables, so the consumer supplies the text.
 
+x86 guests use QEMU's default legacy BIOS. To build arguments for a UEFI guest,
+pass a `QemuFirmwareConfig` with absolute `code` and `vars` paths to
+`build_arguments_for_bindings_with_firmware`. The guest gets the code image
+read-only and the variable store writable. Give each VM its own `vars` file. It is
+an ordinary host file, neither encrypted nor protected by a TPM. `QemuBackend`
+does not accept firmware yet, so it still launches VMs without it.
+
 Network attachments similarly record consumer-owned network IDs and stable
 guest interface IDs. The same network may be attached to more than one guest
 interface. The QEMU adapter verifies that the configured interface and network

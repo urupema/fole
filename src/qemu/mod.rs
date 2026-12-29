@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::{ffi::OsString, os::fd::RawFd, path::PathBuf};
+use std::{
+    ffi::OsString,
+    os::fd::RawFd,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     device::{validate_device_assignments, DeviceAssignment, DeviceAssignmentError},
@@ -148,6 +152,23 @@ pub struct QemuVhostUserDeviceConfig {
     pub queue_size: Option<u16>,
 }
 
+/// Split x86 UEFI firmware images, mapped into the guest as parallel flash.
+///
+/// Both images are raw, and their contents must suit the configured machine. The
+/// consumer supplies both files, gives each VM its own `vars` file, and keeps it
+/// between launches. Fole does not create, copy, or inspect either file.
+///
+/// `vars` is an ordinary writable host file. Nothing here encrypts it, binds it to
+/// a TPM, or detects changes to it, so its contents, including any Secure Boot
+/// keys, are only as trustworthy as the host's control over the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuFirmwareConfig {
+    /// Absolute path of the firmware code image. The guest cannot write to it.
+    pub code: PathBuf,
+    /// Absolute path of this VM's UEFI variable store. The guest can write to it.
+    pub vars: PathBuf,
+}
+
 /// Immutable inputs used to construct one QEMU process command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QemuLaunchConfig {
@@ -235,6 +256,10 @@ pub enum QemuConfigError {
     DuplicateVhostUserSocket(String),
     /// VirtIO ID and queue settings must be supplied together and be nonzero.
     InvalidVhostUserQueueConfig(String),
+    /// Firmware path is not absolute, printable UTF-8, or has no filename component.
+    InvalidFirmwarePath(PathBuf),
+    /// Firmware code and variables use the same path.
+    SharedFirmwarePath(PathBuf),
 }
 
 /// An inherited disk map was refused. Entries are counted from zero.
@@ -279,7 +304,7 @@ pub fn build_arguments(
     resources: VmConfig,
     qmp_path: &str,
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    build_arguments_inner(launch, resources, qmp_path, None, None, &[], &[])
+    build_arguments_inner(launch, resources, qmp_path, None, None, &[], &[], None)
 }
 
 /// Builds QEMU arguments and applies persisted storage roles and access policy.
@@ -289,7 +314,16 @@ pub fn build_arguments_for_storage(
     qmp_path: &str,
     storage: &[StorageAttachment],
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    build_arguments_inner(launch, resources, qmp_path, Some(storage), None, &[], &[])
+    build_arguments_inner(
+        launch,
+        resources,
+        qmp_path,
+        Some(storage),
+        None,
+        &[],
+        &[],
+        None,
+    )
 }
 
 /// Builds QEMU arguments and validates persisted storage and network bindings.
@@ -337,6 +371,24 @@ pub fn build_arguments_for_bindings(
     qmp_path: &str,
     bindings: &QemuBindings<'_>,
 ) -> Result<Vec<OsString>, QemuConfigError> {
+    build_arguments_for_bindings_with_firmware(launch, resources, qmp_path, bindings, None)
+}
+
+/// Builds QEMU arguments for all supported bindings and optional UEFI firmware.
+///
+/// With `None` the arguments equal those of [`build_arguments_for_bindings`], and
+/// the machine uses QEMU's default firmware, which is legacy BIOS on x86 PCs.
+///
+/// Firmware paths are checked as text only. This does not open the files, resolve
+/// symbolic links, or check that the machine type has parallel flash.
+/// [`QemuBackend`] does not use this function and launches without firmware.
+pub fn build_arguments_for_bindings_with_firmware(
+    launch: &QemuLaunchConfig,
+    resources: VmConfig,
+    qmp_path: &str,
+    bindings: &QemuBindings<'_>,
+    firmware: Option<&QemuFirmwareConfig>,
+) -> Result<Vec<OsString>, QemuConfigError> {
     validate_devices_for_launch(launch, bindings.vhost_user_devices, bindings.devices)?;
     build_arguments_inner(
         launch,
@@ -346,9 +398,11 @@ pub fn build_arguments_for_bindings(
         Some(bindings.networks),
         bindings.vhost_user_devices,
         bindings.inherited_disks,
+        firmware,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_arguments_inner(
     launch: &QemuLaunchConfig,
     resources: VmConfig,
@@ -357,6 +411,7 @@ fn build_arguments_inner(
     networks: Option<&[NetworkAttachment]>,
     vhost_user_devices: &[QemuVhostUserDeviceConfig],
     inherited_disks: &[QemuInheritedDiskConfig],
+    firmware: Option<&QemuFirmwareConfig>,
 ) -> Result<Vec<OsString>, QemuConfigError> {
     validate_vm(&resources).map_err(QemuConfigError::InvalidResources)?;
     if let Some(storage) = storage {
@@ -449,6 +504,9 @@ fn build_arguments_inner(
         "-display".into(),
         "none".into(),
     ];
+    if let Some(firmware) = firmware {
+        arguments.extend(firmware_arguments(firmware)?);
+    }
     for disk in &launch.disks {
         let disk_path = disk
             .image
@@ -578,6 +636,32 @@ fn build_arguments_inner(
         format!("unix:{qmp_path},server=on,wait=off").into(),
     ]);
     Ok(arguments)
+}
+
+/// The guest maps unit 0, the code, at the reset vector and unit 1 below it.
+fn firmware_arguments(firmware: &QemuFirmwareConfig) -> Result<[OsString; 4], QemuConfigError> {
+    let code = firmware_path(&firmware.code)?.replace(',', ",,");
+    let vars = firmware_path(&firmware.vars)?.replace(',', ",,");
+    if firmware.code == firmware.vars {
+        return Err(QemuConfigError::SharedFirmwarePath(firmware.vars.clone()));
+    }
+    Ok([
+        "-drive".into(),
+        format!("if=pflash,format=raw,unit=0,readonly=on,file={code}").into(),
+        "-drive".into(),
+        format!("if=pflash,format=raw,unit=1,readonly=off,file={vars}").into(),
+    ])
+}
+
+/// Requires an absolute path, since QEMU reads others such as `nbd:host` as protocols.
+fn firmware_path(path: &Path) -> Result<&str, QemuConfigError> {
+    path.to_str()
+        .filter(|text| {
+            text.starts_with('/')
+                && path.file_name().is_some()
+                && !text.chars().any(char::is_control)
+        })
+        .ok_or_else(|| QemuConfigError::InvalidFirmwarePath(path.to_owned()))
 }
 
 fn validate_storage_for_launch(
