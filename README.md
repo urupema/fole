@@ -85,6 +85,16 @@ or configure passthrough. Provider-created partitions can be listed as separate
 resources, but the ledger does not implement simultaneous sharing or establish
 confidential GPU processing.
 
+The ledger also models host-priority preemption for a guest-owned device. A
+consumer can grant the guest up to five seconds to checkpoint, then receives a
+one-time stop action. Repeated demands do not extend the monotonic deadline,
+and host use stays blocked until the provider confirms that the device is
+quiesced. This state is in memory and the ledger trusts, but cannot verify, the
+provider's confirmation. It does not checkpoint a guest, stop a VM, detach or
+reset a device, clear GPU memory, or make an assignment safe. Consumers must
+integrate those operations and prevent manager starts while a device is
+demanded or in host use.
+
 The manager persists device assignment metadata and asks the backend to
 validate it before start and during recovery. QEMU currently rejects
 non-empty device assignments. Hardware discovery, IOMMU configuration, device
