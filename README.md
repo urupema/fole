@@ -108,7 +108,14 @@ ledger, the manager does not check device readiness, ownership, or demands.
 
 The manager holds the ledger lock until the backend start returns, so a host
 demand waits for a start in progress. A poisoned lock rejects those starts. The
-manager never assigns, releases, or confirms devices. See
+manager never assigns, releases, or confirms devices.
+
+Call `HypervisorManager::enforce_host_demand` by a demand's deadline to stop the
+ledger owner and any other active registered VM whose metadata names the device.
+Before the deadline it does nothing. Call it again after an error to retry a
+stop that did not complete. The manager has no timer. A stopped VM does not mean
+that the device is quiesced, so the host must still wait for the provider's
+confirmation. See
 [phase 8](docs/architecture.md) for the full consumer responsibilities.
 
 The manager persists device assignment metadata and asks the backend to

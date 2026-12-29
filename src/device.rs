@@ -310,32 +310,49 @@ impl DeviceAssignmentLedger {
         validate_device_assignments(assignments)?;
         for DeviceAssignment { device_id, .. } in assignments {
             self.check_ready(device_id)?;
-            let owner_vm_id = self.owner(device_id);
-            if owner_vm_id != Some(vm_id) {
-                return Err(DeviceAssignmentError::NotOwnedByVm {
-                    device_id: device_id.clone(),
-                    vm_id,
-                    owner_vm_id,
-                });
-            }
+            self.check_owner(vm_id, device_id)?;
             self.check_not_demanded(device_id)?;
         }
-        let recorded = self
-            .assignments
-            .get(&vm_id)
+        for assignment in assignments {
+            self.check_assigned(vm_id, assignment)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that the ledger records this exact assignment for one VM,
+    /// regardless of device health and host demands.
+    pub(crate) fn check_assigned(
+        &self,
+        vm_id: u64,
+        requested: &DeviceAssignment,
+    ) -> Result<(), DeviceAssignmentError> {
+        self.check_owner(vm_id, &requested.device_id)?;
+        let assigned = self
+            .assignments_for(vm_id)
+            .and_then(|assignments| {
+                assignments
+                    .iter()
+                    .find(|assignment| assignment.device_id == requested.device_id)
+            })
             .expect("owner map and assignment map are updated atomically");
-        for requested in assignments {
-            let assigned = recorded
-                .iter()
-                .find(|assignment| assignment.device_id == requested.device_id)
-                .expect("owner map and assignment map are updated atomically");
-            if assigned.guest_device_id != requested.guest_device_id {
-                return Err(DeviceAssignmentError::GuestIdentityMismatch {
-                    device_id: requested.device_id.clone(),
-                    requested_guest_device_id: requested.guest_device_id.clone(),
-                    assigned_guest_device_id: assigned.guest_device_id.clone(),
-                });
-            }
+        if assigned.guest_device_id != requested.guest_device_id {
+            return Err(DeviceAssignmentError::GuestIdentityMismatch {
+                device_id: requested.device_id.clone(),
+                requested_guest_device_id: requested.guest_device_id.clone(),
+                assigned_guest_device_id: assigned.guest_device_id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_owner(&self, vm_id: u64, device_id: &str) -> Result<(), DeviceAssignmentError> {
+        let owner_vm_id = self.owner(device_id);
+        if owner_vm_id != Some(vm_id) {
+            return Err(DeviceAssignmentError::NotOwnedByVm {
+                device_id: device_id.to_owned(),
+                vm_id,
+                owner_vm_id,
+            });
         }
         Ok(())
     }
@@ -505,6 +522,13 @@ impl DeviceAssignmentLedger {
         }
         self.host_demands.remove(device_id);
         Ok(())
+    }
+
+    /// Returns the VM named by the active demand for a device.
+    pub(crate) fn demanded_vm(&self, device_id: &str) -> Option<u64> {
+        self.host_demands
+            .get(device_id)
+            .map(|record| record.demand.vm_id)
     }
 
     fn host_demand_mut(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     rc::Rc,
     sync::{Arc, Mutex, TryLockError},
@@ -12,7 +12,7 @@ use fole::{
     capabilities::IsolationProfile,
     device::{
         DeviceAssignment, DeviceAssignmentError, DeviceAssignmentLedger, DeviceDescriptor,
-        DeviceHealth,
+        DeviceHealth, HostDemand, PreemptionAction, PreemptionError,
     },
     lifecycle::VmState,
     manager::{HypervisorError, HypervisorManager, VmAdmissionPolicy, VmBackend},
@@ -40,6 +40,11 @@ type SharedLedger = Arc<Mutex<DeviceAssignmentLedger>>;
 struct Store {
     snapshot: Rc<RefCell<Option<ManagerSnapshot>>>,
     saves: Rc<RefCell<usize>>,
+    /// Successful saves left before every later save fails.
+    saves_before_failure: Rc<Cell<Option<usize>>>,
+    /// Ledger that `save` must find unlocked.
+    probe: Rc<RefCell<Option<SharedLedger>>>,
+    saves_while_locked: Rc<Cell<usize>>,
 }
 
 impl ManagerStore for Store {
@@ -48,6 +53,16 @@ impl ManagerStore for Store {
     }
 
     fn save(&mut self, snapshot: &ManagerSnapshot) -> Result<(), StoreError> {
+        if let Some(ledger) = self.probe.borrow().as_ref() {
+            if ledger.try_lock().is_err() {
+                self.saves_while_locked
+                    .set(self.saves_while_locked.get() + 1);
+            }
+        }
+        match self.saves_before_failure.get() {
+            Some(0) => return Err(StoreError::Io("injected save failure".into())),
+            left => self.saves_before_failure.set(left.map(|left| left - 1)),
+        }
         *self.snapshot.borrow_mut() = Some(snapshot.clone());
         *self.saves.borrow_mut() += 1;
         Ok(())
@@ -62,9 +77,10 @@ struct Backend {
     immediate_stops: usize,
     fail_start: bool,
     fail_stop: bool,
-    /// Ledger that `start` probes in place of a concurrent host demand.
+    /// Ledger that `start` and `stop_immediately` probe in place of another thread.
     probe: Option<SharedLedger>,
     demand_blocked_during_start: Option<bool>,
+    ledger_free_during_stop: Option<bool>,
 }
 
 impl VmBackend for Backend {
@@ -103,6 +119,7 @@ impl VmBackend for Backend {
 
     fn stop_immediately(&mut self, vm_id: u64) -> Result<(), String> {
         self.immediate_stops += 1;
+        self.ledger_free_during_stop = self.probe.as_ref().map(|ledger| ledger.try_lock().is_ok());
         self.stop(vm_id)
     }
 
@@ -611,4 +628,425 @@ fn recovery_without_a_ledger_keeps_supported_device_vms_running() {
 
     assert_eq!(manager.state(VM), Some(VmState::Running));
     assert_eq!(manager.backend().immediate_stops, 0);
+}
+
+/// `VM` runs with both devices under a ledger that has no demands yet.
+fn running_manager(backend: Backend, store: &Store) -> (HypervisorManager<Backend>, SharedLedger) {
+    let ledger = owned_ledger();
+    let mut manager = recover(backend, store, &ledger);
+    register_vms(&mut manager);
+    manager.start(VM).unwrap();
+    (manager, ledger)
+}
+
+fn demand_with_grace(ledger: &SharedLedger, device_id: &str, grace: Duration) -> HostDemand {
+    ledger
+        .lock()
+        .unwrap()
+        .demand_for_host(device_id, grace, Instant::now())
+        .unwrap()
+}
+
+fn assert_vm_untouched(manager: &HypervisorManager<Backend>, vm_id: u64) {
+    assert_eq!(manager.state(vm_id), Some(VmState::Running));
+    assert_eq!(manager.backend().immediate_stops, 0);
+    assert!(manager.backend().active.contains(&vm_id));
+}
+
+#[test]
+fn host_demand_does_not_stop_the_vm_before_its_deadline() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let deadline = demand_with_grace(&ledger, "gpu0", Duration::from_secs(5)).deadline;
+
+    for early in [Duration::from_secs(5), Duration::from_nanos(1)] {
+        assert_eq!(
+            manager.enforce_host_demand("gpu0", deadline - early),
+            Ok(PreemptionAction::AwaitCheckpoint { deadline })
+        );
+    }
+
+    assert_vm_untouched(&manager, VM);
+}
+
+#[test]
+fn due_host_demand_stops_the_owning_vm_once() {
+    for late in [Duration::ZERO, Duration::from_secs(1)] {
+        let store = Store::default();
+        let (mut manager, ledger) = running_manager(Backend::default(), &store);
+        manager.start(OTHER_VM).unwrap();
+        let deadline = demand_with_grace(&ledger, "gpu0", Duration::from_secs(5)).deadline;
+
+        for _ in 0..3 {
+            assert_eq!(
+                manager.enforce_host_demand("gpu0", deadline + late),
+                Ok(PreemptionAction::AwaitQuiescence)
+            );
+        }
+
+        assert_eq!(manager.backend().immediate_stops, 1);
+        assert_eq!(manager.backend().active, BTreeSet::from([OTHER_VM]));
+        assert_eq!(manager.state(VM), Some(VmState::Stopped));
+        assert_eq!(persisted_state(&store), VmState::Stopped);
+        assert_eq!(manager.resources().available(), REQUEST);
+    }
+}
+
+#[test]
+fn enforced_stop_neither_releases_devices_nor_confirms_quiescence() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let demand = demand_with_grace(&ledger, "gpu0", Duration::ZERO);
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", demand.deadline),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+
+    {
+        let mut ledger = ledger.lock().unwrap();
+        assert_eq!(ledger.owner("gpu0"), Some(VM));
+        assert!(!ledger.is_host_ready("gpu0"));
+        assert_eq!(
+            ledger.end_host_use("gpu0"),
+            Err(PreemptionError::HostNotReady("gpu0".into()))
+        );
+    }
+    assert_eq!(
+        manager.start(VM),
+        Err(HypervisorError::DeviceAssignment(
+            DeviceAssignmentError::ReservedForHost("gpu0".into())
+        ))
+    );
+}
+
+#[test]
+fn failed_enforced_stop_is_retried_until_the_vm_is_inactive() {
+    let (mut manager, ledger) = running_manager(
+        Backend {
+            fail_stop: true,
+            ..Backend::default()
+        },
+        &Store::default(),
+    );
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+
+    for attempt in 1..=2 {
+        assert_eq!(
+            manager.enforce_host_demand("gpu0", now),
+            Err(HypervisorError::Backend("injected stop failure".into()))
+        );
+        assert_eq!(manager.backend().immediate_stops, attempt);
+        assert_eq!(manager.state(VM), Some(VmState::Stopping));
+        assert_eq!(manager.resources().available(), REQUEST);
+    }
+
+    manager.backend_mut().fail_stop = false;
+    for _ in 0..2 {
+        assert_eq!(
+            manager.enforce_host_demand("gpu0", now),
+            Ok(PreemptionAction::AwaitQuiescence)
+        );
+    }
+    assert_eq!(manager.backend().immediate_stops, 3);
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+    assert_eq!(manager.resources().available(), CAPACITY);
+}
+
+#[test]
+fn enforced_stop_is_retried_when_stop_intent_cannot_be_saved() {
+    let store = Store::default();
+    let (mut manager, ledger) = running_manager(Backend::default(), &store);
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+
+    store.saves_before_failure.set(Some(0));
+    assert!(matches!(
+        manager.enforce_host_demand("gpu0", now),
+        Err(HypervisorError::Store(_))
+    ));
+    assert_vm_untouched(&manager, VM);
+
+    store.saves_before_failure.set(None);
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+}
+
+#[test]
+fn failure_to_save_a_completed_enforced_stop_is_reported() {
+    let store = Store::default();
+    let (mut manager, ledger) = running_manager(Backend::default(), &store);
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+
+    store.saves_before_failure.set(Some(1));
+    assert!(matches!(
+        manager.enforce_host_demand("gpu0", now),
+        Err(HypervisorError::Store(_))
+    ));
+
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+    assert_eq!(persisted_state(&store), VmState::Stopping);
+    assert_eq!(manager.backend().immediate_stops, 1);
+}
+
+#[test]
+fn confirmed_host_demand_never_stops_the_vm() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let demand = demand_with_grace(&ledger, "gpu0", Duration::from_secs(5));
+    ledger
+        .lock()
+        .unwrap()
+        .confirm_quiesced("gpu0", VM, demand.id)
+        .unwrap();
+
+    for now in [demand.deadline - Duration::from_secs(1), demand.deadline] {
+        assert_eq!(
+            manager.enforce_host_demand("gpu0", now),
+            Ok(PreemptionAction::HostReady)
+        );
+    }
+
+    assert_vm_untouched(&manager, VM);
+}
+
+#[test]
+fn confirmation_after_a_failed_stop_ends_the_retries() {
+    let (mut manager, ledger) = running_manager(
+        Backend {
+            fail_stop: true,
+            ..Backend::default()
+        },
+        &Store::default(),
+    );
+    let demand = demand_with_grace(&ledger, "gpu0", Duration::ZERO);
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", demand.deadline),
+        Err(HypervisorError::Backend("injected stop failure".into()))
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .confirm_quiesced("gpu0", VM, demand.id)
+        .unwrap();
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", demand.deadline),
+        Ok(PreemptionAction::HostReady)
+    );
+
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert_eq!(manager.state(VM), Some(VmState::Stopping));
+}
+
+#[test]
+fn ledger_is_unlocked_during_enforced_backend_stop_and_saves() {
+    let store = Store::default();
+    let (mut manager, ledger) = running_manager(Backend::default(), &store);
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+    manager.backend_mut().probe = Some(Arc::clone(&ledger));
+    *store.probe.borrow_mut() = Some(Arc::clone(&ledger));
+    let saves = *store.saves.borrow();
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+
+    assert_eq!(manager.backend().ledger_free_during_stop, Some(true));
+    assert_eq!(*store.saves.borrow(), saves + 2, "stop intent and result");
+    assert_eq!(store.saves_while_locked.get(), 0);
+    assert!(ledger.try_lock().is_ok());
+}
+
+#[test]
+fn enforcing_a_host_demand_requires_a_configured_ledger() {
+    let mut manager = manager(Backend::default());
+    manager.start(VM).unwrap();
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", Instant::now()),
+        Err(HypervisorError::DeviceLedgerNotConfigured)
+    );
+
+    assert_vm_untouched(&manager, VM);
+}
+
+#[test]
+fn enforcing_a_host_demand_reports_a_poisoned_ledger() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+    poison(&ledger);
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Err(HypervisorError::DeviceLedgerPoisoned)
+    );
+
+    assert_vm_untouched(&manager, VM);
+}
+
+#[test]
+fn enforcing_an_unknown_host_demand_is_an_error() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+
+    for device_id in ["gpu1", "missing"] {
+        assert_eq!(
+            manager.enforce_host_demand(device_id, now),
+            Err(HypervisorError::DevicePreemption(
+                PreemptionError::NoActiveDemand(device_id.into())
+            ))
+        );
+    }
+
+    assert_vm_untouched(&manager, VM);
+}
+
+#[test]
+fn due_host_demand_for_an_unregistered_vm_is_an_error_on_every_call() {
+    let ledger = owned_ledger();
+    let mut manager = HypervisorManager::new(Backend::default(), ResourceLedger::new(CAPACITY));
+    manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+
+    for _ in 0..2 {
+        assert_eq!(
+            manager.enforce_host_demand("gpu0", now),
+            Err(HypervisorError::UnknownVm { vm_id: VM })
+        );
+    }
+
+    assert_eq!(manager.backend().immediate_stops, 0);
+}
+
+#[test]
+fn due_host_demand_stops_the_ledger_owner_even_if_metadata_omits_the_device() {
+    let ledger = owned_ledger();
+    let mut manager = manager(Backend::default());
+    manager
+        .set_device_assignments(VM, vec![assignment("gpu1")])
+        .unwrap();
+    manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+    manager.start(VM).unwrap();
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+}
+
+#[test]
+fn due_host_demand_stops_the_ledger_owner_on_guest_identity_mismatch() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    {
+        let mut ledger = ledger.lock().unwrap();
+        ledger.release(VM).unwrap();
+        ledger
+            .assign(
+                VM,
+                vec![DeviceAssignment {
+                    device_id: "gpu0".into(),
+                    guest_device_id: "changed".into(),
+                }],
+            )
+            .unwrap();
+    }
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+}
+
+#[test]
+fn ownership_released_during_a_demand_still_stops_the_recorded_vm() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+    ledger.lock().unwrap().release(VM).unwrap();
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+}
+
+#[test]
+fn due_host_demand_stops_another_active_vm_with_conflicting_metadata() {
+    let ledger = owned_ledger();
+    {
+        let mut ledger = ledger.lock().unwrap();
+        ledger.release(VM).unwrap();
+        ledger.assign(OTHER_VM, vec![assignment("gpu0")]).unwrap();
+    }
+    let mut manager = manager(Backend::default());
+    manager.set_device_assignments(VM, Vec::new()).unwrap();
+    manager
+        .set_device_assignments(OTHER_VM, vec![assignment("gpu0")])
+        .unwrap();
+    manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+    manager.start(OTHER_VM).unwrap();
+    {
+        let mut ledger = ledger.lock().unwrap();
+        ledger.release(OTHER_VM).unwrap();
+        ledger.assign(VM, vec![assignment("gpu0")]).unwrap();
+    }
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+
+    assert_eq!(manager.state(OTHER_VM), Some(VmState::Stopped));
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+}
+
+#[test]
+fn due_host_demand_for_an_exited_vm_awaits_quiescence_without_a_stop() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+    manager.backend_mut().active.clear();
+    assert_eq!(manager.reconcile(VM), Ok(VmState::Failed));
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+
+    assert_eq!(manager.backend().immediate_stops, 0);
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+}
+
+#[test]
+fn each_demand_on_one_vm_keeps_its_own_deadline_and_shares_the_stop() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let first = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+    let second = demand_with_grace(&ledger, "gpu1", Duration::from_secs(5)).deadline;
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu1", first),
+        Ok(PreemptionAction::AwaitCheckpoint { deadline: second })
+    );
+    assert_vm_untouched(&manager, VM);
+    for (device_id, now) in [("gpu0", first), ("gpu1", second)] {
+        assert_eq!(
+            manager.enforce_host_demand(device_id, now),
+            Ok(PreemptionAction::AwaitQuiescence)
+        );
+    }
+
+    assert_eq!(manager.backend().immediate_stops, 1);
 }

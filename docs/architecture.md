@@ -276,8 +276,9 @@ The ledger trusts the confirmation and cannot verify it. A guest checkpoint or V
 exit alone is not sufficient evidence.
 
 Consumers relay the checkpoint request, poll by the deadline, perform and retry
-the stop, and keep the host off the device until it is ready. The ledger has no
-timer, so late polling delays the stop. Demands do not survive a process restart,
+the stop (directly or through the manager, described below), and keep the host
+off the device until it is ready. The ledger has no timer, so late polling delays
+the stop. Demands do not survive a process restart,
 after which consumers must treat the device state as unknown.
 
 `HypervisorManager` can share the ledger as an
@@ -300,11 +301,39 @@ is cancelled or `end_host_use` is called.
   checked because the lock is poisoned, is stopped immediately. It becomes
   `Failed`, or stays `Stopping` with its resources reserved if the stop is not
   confirmed.
-- The manager only reads the ledger. It never assigns, releases, or confirms a
-  device. A VM stop, a recovery stop, or QMP `DEVICE_DELETED` does not end a
+- The manager never assigns, releases, or confirms a device. It changes ledger
+  state only by polling a demand in `enforce_host_demand`. A VM stop, a recovery stop, or QMP `DEVICE_DELETED` does not end a
   demand or establish that a GPU is quiesced.
 - Each requested inventory device must retain the same guest device ID recorded
   in the ledger. A mismatch rejects start and makes recovery stop the live VM.
+
+`HypervisorManager::enforce_host_demand(device_id, now)` polls one existing
+demand and performs the stop when it is due:
+
+| Demand state | Effect | Result |
+| --- | --- | --- |
+| Before the deadline | None | `AwaitCheckpoint` |
+| Due, VM `Running` or `Stopping` | Immediate stop, without guest shutdown grace | `AwaitQuiescence`, or an error |
+| Due, VM `Stopped` or `Failed` | None | `AwaitQuiescence` |
+| Confirmed | None, even if the VM is still running | `HostReady` |
+
+- The ledger issues `StopGuest` once. Until the demand is confirmed, each later
+  call retries the stop if the manager still records the VM as `Running` or
+  `Stopping`, so a failed backend stop or a failed save of the stop intent is
+  retried by calling again. The manager performs `StopGuest` itself and never
+  returns it.
+- `AwaitQuiescence` means only that the manager records the VM as inactive. It is
+  not evidence that a GPU is quiesced. Only `confirm_quiesced` makes the host
+  ready.
+- Inconsistent metadata does not suppress the host-priority stop. The manager
+  stops the ledger owner and any other active registered VM whose metadata names
+  the device. A known matching VM is still stopped if the ledger owner's VM is
+  unregistered, after which the call returns `UnknownVm`.
+- `DeviceLedgerNotConfigured`, `DeviceLedgerPoisoned`, and `DevicePreemption`
+  (no such demand) report failures before any stop. A backend or store error is
+  returned when a due stop cannot complete. Failed stops remain retryable.
+- The ledger lock is released before any backend or store call. A confirmation
+  that arrives after that does not prevent the stop.
 
 Consumers that share a ledger must:
 
@@ -312,12 +341,13 @@ Consumers that share a ledger must:
   release them only when the VM no longer needs them. The manager verifies both
   the inventory ID and the guest device ID for every requested assignment;
 - never lock the ledger from a `VmBackend` or `ManagerStore` implementation, or
-  start a VM while holding the lock. Either would deadlock. An admission policy
+  start a VM or enforce a demand while holding the lock. Any of these can deadlock. An admission policy
   may lock it but must release it before returning;
 - read `Instant::now` after acquiring the lock for a demand, because waiting for
   a start in progress would otherwise use up the checkpoint grace;
-- keep polling demands for running VMs. The ledger gates starts and recovery only,
-  and `HypervisorManager::reconcile` does not consult it.
+- call `enforce_host_demand` by each deadline and again after any error. The
+  manager has no timer, and `HypervisorManager::reconcile` does not consult the
+  ledger.
 
 After a restart, consumers must, in this order:
 
@@ -388,8 +418,9 @@ health change. `tests/device_preemption_contract.rs` covers grace limits, the
 deadline edge, repeated demands, mismatched and stale confirmations, the single
 stop action, cancellation, device independence, and reservation until host use
 ends. `tests/manager_preemption_contract.rs` covers start admission, lock scope,
-poisoning, late installation, and recovery with a fake backend. These tests use
-no hardware. Remaining work includes backend process supervision, a complete
+poisoning, late installation, recovery, and demand enforcement, including stop
+retries, inconsistent records, and persistence failures, with a fake backend.
+These tests use no hardware. Remaining work includes backend process supervision, a complete
 provider adapter that can establish quiescence, reset and recovery, provider capability contracts, and scheduling. Hardware-specific claims
 require integration reports for each supported path.
 
@@ -422,8 +453,8 @@ hardware and software support evidence.
 The implemented foundation includes phases 1 and 2, admission plus local
 monotonic lease tracking and batch reconciliation from phase 4, the initial
 capability-validation contract from phase 3, and device ownership and preemption
-bookkeeping, manager start and recovery checks against the device ledger, plus QEMU
-vhost-user launch and unplug from phase 8. It has no background polling,
+bookkeeping, manager start and recovery checks against the device ledger,
+caller-driven enforcement of due host demands, plus QEMU vhost-user launch and unplug from phase 8. It has no background polling,
 durable lease provider, boot integration, KVM capability ioctl verification,
 capability attestation, gateway enforcement, physical device passthrough, GPU sharing,
 or confidential-memory launch implementation. Those boundaries remain explicit

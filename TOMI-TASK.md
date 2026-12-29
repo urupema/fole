@@ -263,7 +263,7 @@ that completes while no QMP session is attached cannot be confirmed.
 
 The next slice integrated preemption with the manager.
 
-## Current slice — manager integration of device preemption
+## Previous slice — manager integration of device preemption
 
 Contract: `HypervisorManager` can share an `Arc<Mutex<DeviceAssignmentLedger>>`.
 A VM with device assignments then starts only if every device is known, Ready,
@@ -323,6 +323,70 @@ running. Retry stops left in `Stopping`. The full order is in
 Limit: tested with a fake backend and no hardware. A VM stop or `DEVICE_DELETED`
 is still not evidence of GPU quiescence. The ledger is in-memory, and a demanded
 device discovered during recovery causes immediate stop without checkpoint grace.
+
+The next slice made the manager enforce due demands.
+
+## Current slice — manager enforcement of host demands
+
+Contract: `HypervisorManager::enforce_host_demand(device_id, now)` polls one
+existing demand. Before the deadline it returns `AwaitCheckpoint` without a stop.
+At or after it, the manager immediately stops the VM named by the demand and
+returns `AwaitQuiescence`. While the demand is unconfirmed, each call retries a
+VM still `Running` or `Stopping`, because the ledger issues `StopGuest` only
+once. `HostReady` never causes a stop. The lock is released before backend and
+store calls. The manager never confirms quiescence, releases ownership, or ends a
+demand.
+
+Files: `src/manager.rs` (operation and errors), `src/device.rs` (crate-private
+demand owner lookup, plus an exact-assignment check extracted from the start
+gate), and `tests/manager_preemption_contract.rs`. No dependency was added.
+`HypervisorError::DeviceLedgerNotConfigured` and
+`HypervisorError::DevicePreemption` are new, so exhaustive matches in consumers
+need new arms.
+
+Decisions:
+
+- A due host demand takes priority over manager/ledger metadata consistency. The
+  manager attempts to stop the ledger owner and any other active registered VM
+  whose metadata names the device. A missing owner registration is reported
+  after known matching VMs are stopped.
+- An inactive VM needs no stop. This does not confirm provider quiescence.
+- A failed stop keeps the demand unconfirmed and is retried on the next call.
+
+RED: the 19 new tests first failed to compile because the API did not exist. With
+a stub that returned a fixed `StopGuest` for an invalid VM, all 19 failed on
+assertions and the 17 existing tests passed.
+
+GREEN: all 36 tests in the file pass. They cover deadline boundaries, confirmed
+demands, retries, persistence errors, unlocked backend/store calls, missing and
+poisoned ledgers, unknown demands and VMs, inconsistent records, exited VMs, and
+multiple demands for one VM. Mutation testing was not rerun after the contract
+correction, so no mutation score is claimed.
+
+Review correction: a due demand must still stop the ledger owner when manager
+metadata omits the device, guest IDs disagree, or ledger ownership was released
+while the demand remained active. The original assertions left that VM running
+after the deadline. They were changed first and `cargo test --locked --offline
+--test manager_preemption_contract` reproduced four failures. The manager now
+attempts the host-priority stop for the owner and all active registered VMs
+whose metadata names the device. All 36 focused tests pass after the correction.
+
+The full suite with system QEMU and the urupema-virt `forja-runtime-check` build
+(`FOLE_QEMU_BINARY` and `FOLE_QEMU_FORK_BINARY`) passed 231 tests, up from 212.
+Also passed `cargo fmt --check`,
+`cargo check --locked --offline --all-targets`,
+`cargo clippy --locked --offline --all-targets -- -D warnings`,
+`cargo doc --locked --offline --no-deps`,
+`cargo package --locked --offline --allow-dirty`, `git diff --check`, and the AICP
+checker. With the `arch-scope` fork build, the fork unplug test fails because that
+QEMU aborts at launch. It fails the same way on commit 04656fb, without this
+change.
+
+Limit: tested with a fake backend and no hardware. Enforcement is only as timely
+as the consumer's calls. A confirmation that arrives after the lock is released
+does not prevent the stop. If saving the final `Stopped` state fails, the error
+is returned once; a later call sees an inactive VM and does not save again. The
+stored `Stopping` record is resolved by recovery or replaced by the next save.
 
 Next: supervise backend processes and define the evidence needed to confirm
 quiescence. Phase 8 remains in progress.

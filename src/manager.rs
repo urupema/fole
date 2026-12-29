@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
+    time::Instant,
 };
 
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
     capabilities::IsolationProfile,
     device::{
         validate_device_assignments, DeviceAssignment, DeviceAssignmentError,
-        DeviceAssignmentLedger,
+        DeviceAssignmentLedger, PreemptionAction, PreemptionError,
     },
     lifecycle::{transition, LifecycleError, VmEvent, VmState},
     network::{validate_network_attachments, NetworkAttachment, NetworkAttachmentError},
@@ -148,6 +149,10 @@ pub enum HypervisorError {
     DeviceAssignment(DeviceAssignmentError),
     /// A panic while the device ledger was locked left its state untrusted.
     DeviceLedgerPoisoned,
+    /// The operation needs a device ledger, but none is configured.
+    DeviceLedgerNotConfigured,
+    /// The device ledger rejected a host-priority preemption request.
+    DevicePreemption(PreemptionError),
     /// The backend cannot provide the requested device assignments.
     DeviceBackend(String),
     /// Device configuration can only change while a VM is stopped.
@@ -240,9 +245,10 @@ impl<B: VmBackend> HypervisorManager<B> {
     /// device assignments.
     ///
     /// Such a start then requires every assigned device to be known, Ready, owned
-    /// by that VM, and free of host demands. The manager only reads the ledger: it
-    /// never assigns or releases devices, and a VM stop or a confirmed QEMU unplug
-    /// does not confirm quiescence. VMs without device assignments are not gated.
+    /// by that VM, and free of host demands. The manager never assigns or releases
+    /// devices, and a VM stop or a confirmed QEMU unplug does not confirm
+    /// quiescence. VMs without device assignments are not gated. Outstanding
+    /// demands are enforced only by [`Self::enforce_host_demand`].
     ///
     /// The manager holds the ledger lock while it saves start intent and until
     /// [`VmBackend::start`] returns, so a concurrent host demand waits for the
@@ -844,6 +850,96 @@ impl<B: VmBackend> HypervisorManager<B> {
             .map_err(HypervisorError::Reservation)?;
         self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Stopped;
         self.persist()
+    }
+
+    /// Polls one host demand in the configured device ledger and immediately stops
+    /// the VM it names once the checkpoint deadline has passed.
+    ///
+    /// Returns what the consumer must do next. It never returns
+    /// [`PreemptionAction::StopGuest`], because the manager performs that stop:
+    ///
+    /// - [`PreemptionAction::AwaitCheckpoint`]: the deadline has not passed and
+    ///   nothing was stopped.
+    /// - [`PreemptionAction::AwaitQuiescence`]: the manager records the VM as
+    ///   inactive. **This does not show that the device is quiesced.**
+    /// - [`PreemptionAction::HostReady`]: an adapter confirmed quiescence. The VM
+    ///   is not stopped, even if it is still running.
+    ///
+    /// After an error, call this again: while the demand is unconfirmed, every call
+    /// at or after the deadline retries a VM that is still `Running` or `Stopping`.
+    /// There is no timer, so the stop is only as timely as the calls.
+    ///
+    /// Inconsistent metadata does not suppress the host-priority stop. The
+    /// manager stops the ledger owner and any other active registered VM whose
+    /// metadata names the device. An unregistered ledger owner is reported after
+    /// known matching VMs have been stopped. The device remains blocked until an
+    /// adapter independently confirms quiescence.
+    ///
+    /// The ledger lock is released before any backend or store call, so do not
+    /// hold it when calling this. A confirmation arriving after the release does
+    /// not prevent the stop. The manager never confirms quiescence, releases
+    /// ownership, or ends the demand.
+    pub fn enforce_host_demand(
+        &mut self,
+        device_id: &str,
+        now: Instant,
+    ) -> Result<PreemptionAction, HypervisorError> {
+        let ledger = self
+            .device_ledger
+            .clone()
+            .ok_or(HypervisorError::DeviceLedgerNotConfigured)?;
+        let mut ledger = ledger
+            .lock()
+            .map_err(|_| HypervisorError::DeviceLedgerPoisoned)?;
+        let action = ledger
+            .poll_host_demand(device_id, now)
+            .map_err(HypervisorError::DevicePreemption)?;
+        // The ledger reports `StopGuest` only once, so a failed stop has to be
+        // retried from `AwaitQuiescence`.
+        if !matches!(
+            action,
+            PreemptionAction::StopGuest { .. } | PreemptionAction::AwaitQuiescence
+        ) {
+            return Ok(action);
+        }
+        let owner_vm_id = ledger
+            .demanded_vm(device_id)
+            .expect("demand was polled under the same lock");
+        let mut stop_vm_ids = Vec::new();
+        if self
+            .vms
+            .get(&owner_vm_id)
+            .is_some_and(|vm| !matches!(vm.state, VmState::Stopped | VmState::Failed))
+        {
+            stop_vm_ids.push(owner_vm_id);
+        }
+
+        for (vm_id, vm) in &self.vms {
+            if *vm_id != owner_vm_id
+                && !matches!(vm.state, VmState::Stopped | VmState::Failed)
+                && vm
+                    .device_assignments
+                    .iter()
+                    .any(|assignment| assignment.device_id == device_id)
+            {
+                stop_vm_ids.push(*vm_id);
+            }
+        }
+        drop(ledger);
+
+        let mut stop_error = None;
+        for vm_id in stop_vm_ids {
+            if let Err(error) = self.stop_immediately(vm_id) {
+                stop_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = stop_error {
+            return Err(error);
+        }
+        if !self.vms.contains_key(&owner_vm_id) {
+            return Err(HypervisorError::UnknownVm { vm_id: owner_vm_id });
+        }
+        Ok(PreemptionAction::AwaitQuiescence)
     }
 
     /// Applies a runtime authorization decision to one registered VM.
