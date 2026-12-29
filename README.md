@@ -7,8 +7,9 @@ different projects. KVM acceleration requires a Linux host, while QEMU TCG can
 run without KVM. The `capabilities` module defines ordinary and confidential
 isolation requirements. Its validation is only as trustworthy as the capability
 report supplied by an adapter and does not validate attestation. On Linux,
-`LinuxHostProbe` records KVM and kernel-module settings, TPM versions, and PCI
-IOMMU group membership reported by sysfs. It marks TPM backing unverified, so
+`LinuxHostProbe` records KVM and kernel-module settings, TPM versions, PCI
+device identity and driver links, and IOMMU group membership reported by sysfs.
+It marks TPM backing unverified, so
 these observations cannot satisfy the confidential profile or authorize device
 assignment on their own. The current QEMU backend accepts
 only the `Standard` profile.

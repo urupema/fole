@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use fole::capabilities::IsolationProfile;
+use fole::device::DeviceAssignment;
 use fole::network::NetworkAttachment;
 use fole::qemu::{
     build_arguments, build_arguments_for_attachments, DiskFormat, QemuAccelerator, QemuDiskConfig,
@@ -710,6 +711,34 @@ fn qemu_backend_reconnects_to_a_vm_after_manager_restart() {
     );
     drop(second_manager);
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn qemu_backend_rejects_device_assignment_before_launch() {
+    use fole::manager::VmBackend;
+
+    let mut backend = fole::qemu::QemuBackend::new(PathBuf::from("/tmp/fole-qemu-device-test"));
+    backend
+        .configure_vm(
+            91,
+            QemuLaunchConfig {
+                executable: PathBuf::from("qemu-system-x86_64"),
+                machine: "q35".into(),
+                cpu: "max".into(),
+                accelerator: QemuAccelerator::Tcg,
+                disks: Vec::new(),
+                networks: Vec::new(),
+            },
+        )
+        .unwrap();
+    let devices = [DeviceAssignment {
+        device_id: "gpu0".into(),
+        guest_device_id: "display0".into(),
+    }];
+
+    let error = backend.validate_devices(91, &devices).unwrap_err();
+
+    assert!(error.contains("QEMU device assignment is not configured"));
 }
 
 #[test]

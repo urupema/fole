@@ -41,6 +41,30 @@ struct FakeBackend {
 }
 
 impl VmBackend for FakeBackend {
+    fn validate_storage(
+        &self,
+        _vm_id: u64,
+        storage: &[fole::storage::StorageAttachment],
+    ) -> Result<(), String> {
+        if storage.is_empty() {
+            Ok(())
+        } else {
+            Err("storage assignment unsupported".into())
+        }
+    }
+
+    fn validate_devices(
+        &self,
+        _vm_id: u64,
+        devices: &[fole::device::DeviceAssignment],
+    ) -> Result<(), String> {
+        if devices.is_empty() {
+            Ok(())
+        } else {
+            Err("device assignment unsupported".into())
+        }
+    }
+
     fn start(
         &mut self,
         vm_id: u64,
@@ -394,6 +418,72 @@ fn manager_stops_persisted_vm_when_network_support_is_missing() {
 
     assert_eq!(manager.state(7), Some(VmState::Failed));
     assert!(!manager.backend().active.contains(&7));
+}
+
+#[test]
+fn manager_stops_persisted_vm_when_storage_support_is_missing() {
+    let store = SharedStore::default();
+    *store.snapshot.borrow_mut() = Some(ManagerSnapshot {
+        vms: vec![VmSnapshot {
+            vm_id: 7,
+            config: vm_config(2, 2048),
+            profile: IsolationProfile::Standard,
+            state: VmState::Running,
+            storage_attachments: vec![StorageAttachment {
+                volume_id: 70,
+                device_id: "boot0".into(),
+                role: StorageRole::Boot,
+                access: StorageAccess::ReadWrite,
+            }],
+            network_attachments: Vec::new(),
+            device_assignments: Vec::new(),
+        }],
+    });
+    let mut backend = FakeBackend::default();
+    backend.active.insert(7);
+
+    let manager = HypervisorManager::with_store(
+        backend,
+        ResourceLedger::new(vm_config(4, 4096)),
+        Box::new(store),
+    )
+    .unwrap();
+
+    assert_eq!(manager.state(7), Some(VmState::Failed));
+    assert!(!manager.backend().active.contains(&7));
+    assert_eq!(manager.resources().available(), vm_config(4, 4096));
+}
+
+#[test]
+fn manager_stops_persisted_vm_when_device_support_is_missing() {
+    let store = SharedStore::default();
+    *store.snapshot.borrow_mut() = Some(ManagerSnapshot {
+        vms: vec![VmSnapshot {
+            vm_id: 7,
+            config: vm_config(2, 2048),
+            profile: IsolationProfile::Standard,
+            state: VmState::Running,
+            storage_attachments: Vec::new(),
+            network_attachments: Vec::new(),
+            device_assignments: vec![fole::device::DeviceAssignment {
+                device_id: "gpu0".into(),
+                guest_device_id: "display0".into(),
+            }],
+        }],
+    });
+    let mut backend = FakeBackend::default();
+    backend.active.insert(7);
+
+    let manager = HypervisorManager::with_store(
+        backend,
+        ResourceLedger::new(vm_config(4, 4096)),
+        Box::new(store),
+    )
+    .unwrap();
+
+    assert_eq!(manager.state(7), Some(VmState::Failed));
+    assert!(!manager.backend().active.contains(&7));
+    assert_eq!(manager.resources().available(), vm_config(4, 4096));
 }
 
 #[test]

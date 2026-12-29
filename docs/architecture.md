@@ -118,12 +118,18 @@ memory-encryption technology. The QEMU backend currently supports only the
 Standard profile.
 
 `LinuxHostProbe` now records `/dev/kvm` metadata, AMD SEV and SEV-SNP kernel
-settings, Intel TDX kernel settings, TPM major versions, and PCI devices grouped
-by `/sys/kernel/iommu_groups`. Its report marks TPM backing unverified and
-cannot authorize the confidential profile. IOMMU group enumeration describes
-kernel-reported membership only. It does not bind devices, verify DMA isolation,
-prove that a specific QEMU binary can launch protected guests, query KVM
-capability ioctls, or validate attestation. Still needed
+settings, Intel TDX kernel settings, TPM major versions, PCI vendor/device/class
+IDs, current driver links, IOMMU group links, and group membership. Its report
+marks TPM backing unverified and cannot authorize the confidential profile.
+Unreadable or malformed PCI attributes and links, malformed numeric IOMMU group
+IDs, and non-UTF-8 names mark the affected inventory unreadable. Other names
+that are not canonical PCI addresses or group IDs are ignored. When both
+inventories are otherwise complete but disagree about group membership, both are
+marked unreadable and the conflicting observations are retained. Agreement
+between them is a consistency check, not evidence of isolation.
+These sysfs observations describe kernel-reported state only. They do not bind
+devices, verify DMA isolation, prove that a specific QEMU binary can launch
+protected guests, query KVM capability ioctls, or validate attestation. Still needed
 are trusted host/backend capability discovery for architecture and accelerators,
 plus validation that IOMMU topology and device state are safe for a specific
 assignment. Attestation evidence is also required. Never infer a capability

@@ -17,11 +17,23 @@ fn main() {
     for group in &snapshot.iommu_groups {
         println!("  group {}: {:?}", group.id, group.devices);
     }
+    println!("PCI inventory: {:?}", snapshot.pci_inventory);
+    for device in &snapshot.pci_devices {
+        println!(
+            "  {} {:04x}:{:04x} class={:06x} driver={:?} iommu_group={:?}",
+            device.bdf,
+            device.vendor_id,
+            device.device_id,
+            device.class,
+            device.driver,
+            device.iommu_group
+        );
+    }
     println!(
         "Reported security inputs: {:?}",
         snapshot.reported_security_capabilities()
     );
-    println!("These observations do not verify confidential launch or device assignment.");
+    println!("These observations do not verify confidential launch, DMA isolation, or safe device assignment.");
 }
 
 #[cfg(not(target_os = "linux"))]

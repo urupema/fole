@@ -119,5 +119,6 @@ pub fn validate_isolation_profile(
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    KernelFeatureState, LinuxHostProbe, LinuxHostSnapshot, ProbeStatus, TpmDeviceInfo,
+    IommuGroupInfo, KernelFeatureState, LinuxHostProbe, LinuxHostSnapshot, PciDeviceInfo,
+    ProbeStatus, TpmDeviceInfo,
 };

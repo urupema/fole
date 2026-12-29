@@ -1,15 +1,37 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
+use std::{cell::RefCell, rc::Rc};
+
 use fole::{
     capabilities::IsolationProfile,
     device::{DeviceAssignment, DeviceAssignmentError},
     lifecycle::VmState,
     manager::{HypervisorError, HypervisorManager, VmBackend},
     network::NetworkAttachment,
+    persistence::{ManagerSnapshot, ManagerStore, StoreError},
     reservation::ResourceLedger,
     storage::StorageAttachment,
     VmConfig,
 };
+
+#[derive(Clone, Default)]
+struct TestStore {
+    fail_save: Rc<RefCell<bool>>,
+}
+
+impl ManagerStore for TestStore {
+    fn load(&mut self) -> Result<Option<ManagerSnapshot>, StoreError> {
+        Ok(None)
+    }
+
+    fn save(&mut self, _snapshot: &ManagerSnapshot) -> Result<(), StoreError> {
+        if *self.fail_save.borrow() {
+            Err(StoreError::Io("injected write failure".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[derive(Default)]
 struct Backend {
@@ -173,5 +195,70 @@ fn one_inventory_device_cannot_be_configured_for_two_vms() {
             device_id: "gpu0".into(),
             owner_vm_id: 12,
         })
+    );
+}
+
+#[test]
+fn persistence_failure_rolls_back_device_assignment_change() {
+    let store = TestStore::default();
+    let fail_save = Rc::clone(&store.fail_save);
+    let mut manager = HypervisorManager::with_store(
+        Backend {
+            supports_devices: true,
+            ..Backend::default()
+        },
+        ResourceLedger::new(VmConfig {
+            vcpus: 2,
+            memory_mib: 1024,
+        }),
+        Box::new(store),
+    )
+    .unwrap();
+    manager
+        .register(
+            12,
+            VmConfig {
+                vcpus: 1,
+                memory_mib: 512,
+            },
+        )
+        .unwrap();
+    manager
+        .set_device_assignments(12, vec![assignment("gpu0", "display0")])
+        .unwrap();
+    *fail_save.borrow_mut() = true;
+
+    assert!(matches!(
+        manager.set_device_assignments(12, vec![assignment("gpu1", "display1")]),
+        Err(HypervisorError::Store(_))
+    ));
+    assert_eq!(
+        manager.device_assignments(12),
+        Some(&[assignment("gpu0", "display0")][..])
+    );
+}
+
+#[test]
+fn attaching_a_duplicate_identity_to_one_vm_is_rejected_without_changing_assignments() {
+    let mut manager = manager(Backend::default());
+    manager
+        .attach_device(12, assignment("gpu0", "display0"))
+        .unwrap();
+
+    assert_eq!(
+        manager.attach_device(12, assignment("gpu0", "display1")),
+        Err(HypervisorError::DeviceAssignment(
+            DeviceAssignmentError::DuplicateDevice("gpu0".into())
+        ))
+    );
+    assert_eq!(
+        manager.attach_device(12, assignment("gpu1", "display0")),
+        Err(HypervisorError::DeviceAssignment(
+            DeviceAssignmentError::DuplicateGuestDevice("display0".into())
+        ))
+    );
+    assert_eq!(
+        manager.device_assignments(12),
+        Some(&[assignment("gpu0", "display0")][..])
     );
 }
