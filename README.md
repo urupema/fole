@@ -122,6 +122,12 @@ VM its own `vars` file; Fole neither creates it nor detects sharing. It is an
 ordinary host file, neither encrypted nor protected by a TPM, and using UEFI
 firmware does not mean that Secure Boot is enforced.
 
+To build arguments with a visible display, pass a `QemuDisplay` (`None`, `Gtk`,
+`Sdl`, or `Curses`) to `build_arguments_for_bindings_with_firmware_and_display`. The
+other builders and `QemuBackend` always use `-display none`. This selects the host
+display only: Fole adds no guest video device for it, and the QEMU binary must
+support the chosen display.
+
 Network attachments similarly record consumer-owned network IDs and stable
 guest interface IDs. The same network may be attached to more than one guest
 interface. The QEMU adapter verifies that the configured interface and network

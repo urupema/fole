@@ -169,6 +169,22 @@ pub struct QemuFirmwareConfig {
     pub vars: PathBuf,
 }
 
+/// Host display that QEMU opens for a guest, passed as its `-display` value.
+///
+/// This selects a host interface only and adds no guest video device. The QEMU
+/// binary must include the chosen display, and Fole does not check that it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QemuDisplay {
+    /// No display. Every builder without a display parameter uses this.
+    None,
+    /// GTK window, which needs access to a graphical session.
+    Gtk,
+    /// SDL window, which needs access to a graphical session.
+    Sdl,
+    /// Text mode display drawn in the terminal QEMU runs in.
+    Curses,
+}
+
 /// Immutable inputs used to construct one QEMU process command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QemuLaunchConfig {
@@ -304,7 +320,17 @@ pub fn build_arguments(
     resources: VmConfig,
     qmp_path: &str,
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    build_arguments_inner(launch, resources, qmp_path, None, None, &[], &[], None)
+    build_arguments_inner(
+        launch,
+        resources,
+        qmp_path,
+        None,
+        None,
+        &[],
+        &[],
+        None,
+        QemuDisplay::None,
+    )
 }
 
 /// Builds QEMU arguments and applies persisted storage roles and access policy.
@@ -323,6 +349,7 @@ pub fn build_arguments_for_storage(
         &[],
         &[],
         None,
+        QemuDisplay::None,
     )
 }
 
@@ -389,6 +416,30 @@ pub fn build_arguments_for_bindings_with_firmware(
     bindings: &QemuBindings<'_>,
     firmware: Option<&QemuFirmwareConfig>,
 ) -> Result<Vec<OsString>, QemuConfigError> {
+    build_arguments_for_bindings_with_firmware_and_display(
+        launch,
+        resources,
+        qmp_path,
+        bindings,
+        firmware,
+        QemuDisplay::None,
+    )
+}
+
+/// Builds QEMU arguments for all supported bindings, optional UEFI firmware, and
+/// the selected display.
+///
+/// With [`QemuDisplay::None`] the arguments equal those of
+/// [`build_arguments_for_bindings_with_firmware`]. Other displays change only the
+/// `-display` value. [`QemuBackend`] always launches with [`QemuDisplay::None`].
+pub fn build_arguments_for_bindings_with_firmware_and_display(
+    launch: &QemuLaunchConfig,
+    resources: VmConfig,
+    qmp_path: &str,
+    bindings: &QemuBindings<'_>,
+    firmware: Option<&QemuFirmwareConfig>,
+    display: QemuDisplay,
+) -> Result<Vec<OsString>, QemuConfigError> {
     validate_devices_for_launch(launch, bindings.vhost_user_devices, bindings.devices)?;
     build_arguments_inner(
         launch,
@@ -399,6 +450,7 @@ pub fn build_arguments_for_bindings_with_firmware(
         bindings.vhost_user_devices,
         bindings.inherited_disks,
         firmware,
+        display,
     )
 }
 
@@ -412,6 +464,7 @@ fn build_arguments_inner(
     vhost_user_devices: &[QemuVhostUserDeviceConfig],
     inherited_disks: &[QemuInheritedDiskConfig],
     firmware: Option<&QemuFirmwareConfig>,
+    display: QemuDisplay,
 ) -> Result<Vec<OsString>, QemuConfigError> {
     validate_vm(&resources).map_err(QemuConfigError::InvalidResources)?;
     if let Some(storage) = storage {
@@ -502,7 +555,12 @@ fn build_arguments_inner(
         "-m".into(),
         format!("{}M", resources.memory_mib).into(),
         "-display".into(),
-        "none".into(),
+        match display {
+            QemuDisplay::None => "none".into(),
+            QemuDisplay::Gtk => "gtk".into(),
+            QemuDisplay::Sdl => "sdl".into(),
+            QemuDisplay::Curses => "curses".into(),
+        },
     ];
     if let Some(firmware) = firmware {
         arguments.extend(firmware_arguments(firmware)?);

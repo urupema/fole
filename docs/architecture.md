@@ -465,6 +465,23 @@ this test.
 `tests/qemu_inherited_disk_contract.rs` compares the arguments an executable
 receives with firmware, a vhost-user device, and inherited disks combined.
 
+#### Display selection
+
+`build_arguments_for_bindings_with_firmware_and_display` takes the same inputs as
+`build_arguments_for_bindings_with_firmware` plus a `QemuDisplay`: `None`, `Gtk`,
+`Sdl`, or `Curses`. It changes only the value after `-display`. All earlier builders
+use `None`, so their arguments are unchanged.
+
+- The builder adds no guest video device, and its `-nodefaults` option removes
+  QEMU's default one. A window may therefore show no guest graphics.
+- Fole does not check that the QEMU binary includes the display, or that a graphical
+  session or terminal is available. QEMU reports those errors at launch.
+- `QemuBackend` still launches with `-display none`. It also gives QEMU null standard
+  streams, which `Curses` could not use.
+
+`tests/qemu_display_contract.rs` compares complete command lines for every display,
+with and without firmware, and for every earlier builder. It does not open a display.
+
 ### Phase 7 — network and gateway policy — in progress
 
 The manager now stores consumer-owned network IDs and guest interface IDs,

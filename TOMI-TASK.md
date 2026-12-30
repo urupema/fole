@@ -879,3 +879,28 @@ Two IDs for the same storage are left to the QEMU exact-alias check, and other m
 processes, and hosts are not coordinated. Existing state with a shared ID no longer
 loads and needs manual correction. The new `HypervisorError::VolumeAlreadyConfigured`
 variant breaks consumers that match the enum exhaustively.
+
+## Current slice — display selection in the QEMU argument builder
+
+Contract: `build_arguments_for_bindings_with_firmware_and_display` takes the inputs of
+`build_arguments_for_bindings_with_firmware` plus a `QemuDisplay` (`None`, `Gtk`,
+`Sdl`, or `Curses`), which sets only the value after `-display`. Every existing builder
+keeps its signature and its exact `-display none` arguments.
+
+Files: `src/qemu/mod.rs`, `tests/qemu_display_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: `cargo test --locked --offline --test qemu_display_contract` ran before any source
+change and did not compile, because the enum and builder did not exist. With the API
+present but the display ignored, the variant test failed on its assertion for `Gtk`,
+with `none` in place of `gtk`. The tests for existing builders and binding validation
+passed at that point and guard existing behavior.
+
+GREEN: all three display tests and the six firmware tests pass. The full suite passed
+305 tests, both without the QEMU variables and with `FOLE_QEMU_BINARY` set. The
+firmware image variables were not set, so the real UEFI test was skipped. The fmt,
+check, clippy, and doc commands passed.
+
+Limits: no display was opened. The builder adds no guest video device, and does not
+check that QEMU, a graphical session, or a terminal supports the display. `QemuBackend`
+still launches with `-display none`.
