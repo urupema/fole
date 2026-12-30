@@ -752,7 +752,7 @@ fn failed_enforced_stop_is_retried_until_the_vm_is_inactive() {
 }
 
 #[test]
-fn enforced_stop_is_retried_when_stop_intent_cannot_be_saved() {
+fn enforced_stop_attempts_backend_when_stop_intent_cannot_be_saved() {
     let store = Store::default();
     let (mut manager, ledger) = running_manager(Backend::default(), &store);
     let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
@@ -762,7 +762,9 @@ fn enforced_stop_is_retried_when_stop_intent_cannot_be_saved() {
         manager.enforce_host_demand("gpu0", now),
         Err(HypervisorError::Store(_))
     ));
-    assert_vm_untouched(&manager, VM);
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert!(!manager.backend().active.contains(&VM));
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
 
     store.saves_before_failure.set(None);
     assert_eq!(

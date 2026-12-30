@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use fole::{
-    authorization::{AuthorizationDecision, CredentialInvalidator, RuntimeAuthorizationController},
+    authorization::{
+        AuthorizationDecision, CredentialInvalidator, LeaseAuthorizationController, LeaseClock,
+        RuntimeAuthorizationController,
+    },
     capabilities::IsolationProfile,
-    manager::{AuthorizationEnforcementError, HypervisorManager, VmBackend},
+    lifecycle::VmState,
+    manager::{
+        AuthorizationEnforcementError, AuthorizedStartError, HypervisorError, HypervisorManager,
+        VmBackend,
+    },
     reservation::ResourceLedger,
     VmConfig,
 };
@@ -14,19 +26,25 @@ use fole::{
 struct Backend {
     active: bool,
     fail_immediate_stop: bool,
+    fail_start: bool,
+    start_calls: Vec<u64>,
     events: Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl VmBackend for Backend {
     fn start(
         &mut self,
-        _vm_id: u64,
+        vm_id: u64,
         _config: VmConfig,
         _profile: IsolationProfile,
         _storage: &[fole::storage::StorageAttachment],
         _networks: &[fole::network::NetworkAttachment],
         _devices: &[fole::device::DeviceAssignment],
     ) -> Result<(), String> {
+        self.start_calls.push(vm_id);
+        if self.fail_start {
+            return Err("backend could not launch".into());
+        }
         self.active = true;
         Ok(())
     }
@@ -77,10 +95,16 @@ impl CredentialInvalidator for Invalidator {
 
 fn manager() -> (HypervisorManager<Backend>, Rc<RefCell<Vec<&'static str>>>) {
     let events = Rc::new(RefCell::new(Vec::new()));
-    let backend = Backend {
+    let mut manager = stopped_manager(Backend {
         events: Rc::clone(&events),
         ..Backend::default()
-    };
+    });
+    manager.start(17).unwrap();
+    (manager, events)
+}
+
+/// A manager with VM 17 registered but never started.
+fn stopped_manager(backend: Backend) -> HypervisorManager<Backend> {
     let mut manager = HypervisorManager::new(
         backend,
         ResourceLedger::new(VmConfig {
@@ -97,8 +121,7 @@ fn manager() -> (HypervisorManager<Backend>, Rc<RefCell<Vec<&'static str>>>) {
             },
         )
         .unwrap();
-    manager.start(17).unwrap();
-    (manager, events)
+    manager
 }
 
 #[test]
@@ -198,6 +221,7 @@ fn controller_error_and_failed_shutdown_keep_resources_reserved() {
         active: true,
         fail_immediate_stop: true,
         events: Rc::clone(&events),
+        ..Backend::default()
     };
     let mut manager = HypervisorManager::new(
         backend,
@@ -290,4 +314,141 @@ fn batch_reconciliation_checks_every_vm_and_reports_failures_by_identity() {
     );
     assert_eq!(&*events.borrow(), &["stop-immediately"]);
     assert_eq!(manager.resources().available().vcpus, 2);
+}
+
+#[derive(Clone)]
+struct ManualClock(Arc<Mutex<Instant>>);
+
+impl LeaseClock for ManualClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// Requests an authorized start of VM 17 and checks that a refusal had no effect.
+fn assert_start_refused(
+    controller: &mut dyn RuntimeAuthorizationController,
+    expected: AuthorizedStartError,
+) {
+    let mut manager = stopped_manager(Backend::default());
+
+    let result = manager.start_authorized(17, controller);
+
+    assert!(
+        manager.backend().start_calls.is_empty(),
+        "backend start was called without a valid authorization"
+    );
+    assert_eq!(result, Err(expected));
+    assert_eq!(manager.state(17), Some(VmState::Stopped));
+    assert_eq!(manager.resources().available().vcpus, 4);
+}
+
+#[test]
+fn authorized_start_refuses_a_missing_lease() {
+    assert_start_refused(
+        &mut LeaseAuthorizationController::default(),
+        AuthorizedStartError::Denied(AuthorizationDecision::Expired),
+    );
+}
+
+#[test]
+fn authorized_start_refuses_an_expired_lease() {
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let mut controller = LeaseAuthorizationController::with_clock(ManualClock(Arc::clone(&now)));
+    controller.grant_for(17, Duration::from_secs(10)).unwrap();
+    *now.lock().unwrap() += Duration::from_secs(10);
+
+    assert_start_refused(
+        &mut controller,
+        AuthorizedStartError::Denied(AuthorizationDecision::Expired),
+    );
+}
+
+#[test]
+fn authorized_start_refuses_a_revoked_lease() {
+    let mut controller = LeaseAuthorizationController::default();
+    controller.grant_for(17, Duration::from_secs(60)).unwrap();
+    controller.revoke(17);
+
+    assert_start_refused(
+        &mut controller,
+        AuthorizedStartError::Denied(AuthorizationDecision::Revoked),
+    );
+}
+
+#[test]
+fn authorized_start_refuses_when_the_controller_fails() {
+    assert_start_refused(
+        &mut FixedController(Err("controller unavailable".into())),
+        AuthorizedStartError::Controller("controller unavailable".into()),
+    );
+}
+
+#[test]
+fn authorized_start_launches_only_the_vm_holding_a_valid_lease() {
+    let mut manager = stopped_manager(Backend::default());
+    manager
+        .register(
+            18,
+            VmConfig {
+                vcpus: 2,
+                memory_mib: 2048,
+            },
+        )
+        .unwrap();
+    let mut controller = LeaseAuthorizationController::default();
+    controller.grant_for(18, Duration::from_secs(60)).unwrap();
+
+    assert_eq!(
+        manager.start_authorized(17, &mut controller),
+        Err(AuthorizedStartError::Denied(AuthorizationDecision::Expired))
+    );
+    assert_eq!(manager.start_authorized(18, &mut controller), Ok(()));
+
+    assert_eq!(manager.backend().start_calls, [18]);
+    assert_eq!(manager.state(17), Some(VmState::Stopped));
+    assert_eq!(manager.state(18), Some(VmState::Running));
+}
+
+#[test]
+fn authorized_start_reports_backend_failure_as_a_start_error() {
+    let mut manager = stopped_manager(Backend {
+        fail_start: true,
+        ..Backend::default()
+    });
+
+    assert_eq!(
+        manager.start_authorized(17, &mut FixedController(Ok(AuthorizationDecision::Valid))),
+        Err(AuthorizedStartError::Start(HypervisorError::Backend(
+            "backend could not launch".into()
+        )))
+    );
+    assert_eq!(manager.backend().start_calls, [17]);
+    assert_eq!(manager.state(17), Some(VmState::Failed));
+    assert_eq!(manager.resources().available().vcpus, 4);
+}
+
+#[test]
+fn authorized_start_reports_manager_rejection_as_a_start_error() {
+    let mut manager = stopped_manager(Backend::default());
+
+    assert_eq!(
+        manager.start_authorized(99, &mut FixedController(Ok(AuthorizationDecision::Valid))),
+        Err(AuthorizedStartError::Start(HypervisorError::UnknownVm {
+            vm_id: 99
+        }))
+    );
+    assert!(manager.backend().start_calls.is_empty());
+}
+
+#[test]
+fn refused_authorized_start_does_not_stop_a_running_vm() {
+    let (mut manager, events) = manager();
+
+    assert_eq!(
+        manager.start_authorized(17, &mut FixedController(Ok(AuthorizationDecision::Revoked))),
+        Err(AuthorizedStartError::Denied(AuthorizationDecision::Revoked))
+    );
+    assert!(events.borrow().is_empty());
+    assert_eq!(manager.state(17), Some(VmState::Running));
 }

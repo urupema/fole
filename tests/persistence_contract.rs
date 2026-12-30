@@ -247,6 +247,55 @@ fn manager_recovery_rejects_one_volume_in_two_vms_before_contacting_the_backend(
 }
 
 #[test]
+fn immediate_stop_attempts_backend_when_persisting_stop_intent_fails() {
+    let store = SharedStore::default();
+    let fail_save = Rc::clone(&store.fail_save);
+    let mut manager = HypervisorManager::with_store(
+        FakeBackend::default(),
+        ResourceLedger::new(vm_config(4, 4096)),
+        Box::new(store),
+    )
+    .unwrap();
+    manager.register(17, vm_config(2, 2048)).unwrap();
+    manager.start(17).unwrap();
+    *fail_save.borrow_mut() = true;
+
+    let result = manager.stop_immediately(17);
+
+    assert!(matches!(result, Err(HypervisorError::Store(_))));
+    assert!(!manager.backend().active.contains(&17));
+}
+
+#[test]
+fn immediate_stop_reports_both_failures_and_keeps_vm_reserved_for_retry() {
+    let store = SharedStore::default();
+    let fail_save = Rc::clone(&store.fail_save);
+    let mut manager = HypervisorManager::with_store(
+        FakeBackend {
+            fail_immediate_stop: true,
+            ..FakeBackend::default()
+        },
+        ResourceLedger::new(vm_config(4, 4096)),
+        Box::new(store),
+    )
+    .unwrap();
+    manager.register(17, vm_config(2, 2048)).unwrap();
+    manager.start(17).unwrap();
+    *fail_save.borrow_mut() = true;
+
+    let result = manager.stop_immediately(17);
+
+    assert!(matches!(
+        result,
+        Err(HypervisorError::Backend(message))
+            if message.contains("immediate stop failed")
+                && message.contains("injected write failure")
+    ));
+    assert!(manager.backend().active.contains(&17));
+    assert_eq!(manager.state(17), Some(VmState::Stopping));
+}
+
+#[test]
 fn file_store_round_trips_a_versioned_manager_snapshot() {
     let directory = test_directory("round-trip");
     std::fs::create_dir_all(&directory).unwrap();

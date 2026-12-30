@@ -85,6 +85,19 @@ pub trait VmBackend {
             Err("backend does not declare device assignment support".into())
         }
     }
+    /// Validates persisted device configuration without requiring current host state.
+    ///
+    /// Recovery uses this check to decide whether a VM that is already running
+    /// can remain attached to the manager. Backends with dynamic hardware
+    /// inventories should override it so transient probe failures do not cause
+    /// an otherwise healthy VM to be stopped.
+    fn validate_device_configuration(
+        &self,
+        vm_id: u64,
+        assignments: &[DeviceAssignment],
+    ) -> Result<(), String> {
+        self.validate_devices(vm_id, assignments)
+    }
     /// Creates and starts a VM with the requested resource configuration.
     fn start(
         &mut self,
@@ -197,6 +210,68 @@ impl std::fmt::Display for AuthorizationEnforcementError {
 
 impl std::error::Error for AuthorizationEnforcementError {}
 
+/// Reason why [`HypervisorManager::start_authorized`] did not report a started VM.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AuthorizedStartError {
+    /// The controller could not supply a decision, so no start was attempted.
+    Controller(String),
+    /// The controller supplied this decision instead of
+    /// [`AuthorizationDecision::Valid`], so no start was attempted.
+    Denied(AuthorizationDecision),
+    /// Authorization was valid, but [`HypervisorManager::start`] failed.
+    Start(HypervisorError),
+}
+
+impl std::fmt::Display for AuthorizedStartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "authorized start failed: {self:?}")
+    }
+}
+
+impl std::error::Error for AuthorizedStartError {}
+
+/// Problems met while recovering one persisted active VM with
+/// [`HypervisorManager::with_store_and_authorization`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AuthorizedRecoveryFailure {
+    /// The backend could not tell whether the VM was live.
+    pub liveness_check: Option<String>,
+    /// The controller could not supply a decision.
+    pub authorization_check: Option<String>,
+    /// Credentials of a revoked VM could not be invalidated.
+    pub credential_invalidation: Option<String>,
+    /// The backend did not confirm the stop, so the VM may still be active. It
+    /// is [`VmState::Stopping`] and keeps its resources reserved.
+    pub vm_shutdown: Option<String>,
+}
+
+/// Manager restored by [`HypervisorManager::with_store_and_authorization`].
+#[must_use = "failures can name VMs that may still be active"]
+pub struct AuthorizedRecovery<B> {
+    /// The restored manager, which can retry the failed work.
+    pub manager: HypervisorManager<B>,
+    /// Problems by VM identity. Empty when every decision was enforced.
+    pub failures: BTreeMap<u64, AuthorizedRecoveryFailure>,
+}
+
+/// Reason why [`HypervisorManager::with_store_and_authorization`] returned no
+/// manager.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthorizedRecoveryError {
+    /// The store or reservation failure that prevented recovery.
+    pub error: HypervisorError,
+    /// Problems met while enforcing decisions before that failure.
+    pub failures: BTreeMap<u64, AuthorizedRecoveryFailure>,
+}
+
+impl std::fmt::Display for AuthorizedRecoveryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "authorized recovery failed: {self:?}")
+    }
+}
+
+impl std::error::Error for AuthorizedRecoveryError {}
+
 /// Authorization failures collected while checking every registered VM.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AuthorizationBatchError {
@@ -231,6 +306,19 @@ struct ManagedVm {
     storage_attachments: Vec<StorageAttachment>,
     network_attachments: Vec<NetworkAttachment>,
     device_assignments: Vec<DeviceAssignment>,
+}
+
+impl ManagedVm {
+    fn restored(persisted: &VmSnapshot, state: VmState) -> Self {
+        Self {
+            config: persisted.config,
+            profile: persisted.profile,
+            state,
+            storage_attachments: persisted.storage_attachments.clone(),
+            network_attachments: persisted.network_attachments.clone(),
+            device_assignments: persisted.device_assignments.clone(),
+        }
+    }
 }
 
 /// Coordinates backend operations, lifecycle state, and resource reservations.
@@ -335,6 +423,142 @@ impl<B: VmBackend> HypervisorManager<B> {
         Self::recover(manager, store)
     }
 
+    /// Restores a manager as [`Self::with_store`] does, but keeps a persisted
+    /// active VM running only if the controller reports
+    /// [`AuthorizationDecision::Valid`] for it.
+    ///
+    /// Every record persisted as `Starting`, `Running`, or `Stopping` is checked,
+    /// in VM ID order, even after an earlier one failed:
+    ///
+    /// - `Valid`: the ordinary recovery rules apply, including backend support and
+    ///   the optional device ledger of [`Self::with_store_and_device_ledger`].
+    /// - `Expired` (including a missing lease) or a controller error: the VM is
+    ///   stopped immediately and becomes `Stopped`.
+    /// - `Revoked`: credentials are invalidated first, even if the VM already
+    ///   exited. The VM is then stopped as above, even if invalidation failed.
+    /// - Unknown liveness: the VM is stopped immediately, even if authorized. An
+    ///   authorized VM then becomes `Failed`.
+    ///
+    /// A VM whose stop is not confirmed becomes `Stopping` and keeps its resources
+    /// reserved. Such problems are returned next to the manager in
+    /// [`AuthorizedRecovery::failures`]. Retry a stop with
+    /// [`Self::stop_immediately`], and a credential invalidation with
+    /// [`Self::reconcile_authorization`] while the VM is still revoked.
+    ///
+    /// An error means that no manager exists. If the state could not be loaded or
+    /// is invalid, no VM was checked or stopped. A reservation or state write
+    /// failure is reported only after every record was checked. The new states
+    /// were then not saved, so a later attempt checks the same records again.
+    ///
+    /// Leases are not persisted, so install fresh authenticated grants before
+    /// calling this. Each decision is read once. Keep scheduling
+    /// [`Self::reconcile_all_authorization`] afterwards, which also covers
+    /// revocations of VMs persisted as inactive.
+    pub fn with_store_and_authorization(
+        backend: B,
+        resources: ResourceLedger,
+        store: Box<dyn ManagerStore>,
+        device_ledger: Option<Arc<Mutex<DeviceAssignmentLedger>>>,
+        controller: &mut dyn RuntimeAuthorizationController,
+        credential_invalidator: &mut dyn CredentialInvalidator,
+    ) -> Result<AuthorizedRecovery<B>, AuthorizedRecoveryError> {
+        let mut manager = Self::new(backend, resources);
+        manager.device_ledger = device_ledger;
+        let mut failures = BTreeMap::new();
+        match manager.recover_authorized(store, controller, credential_invalidator, &mut failures) {
+            Ok(()) => Ok(AuthorizedRecovery { manager, failures }),
+            Err(error) => Err(AuthorizedRecoveryError { error, failures }),
+        }
+    }
+
+    fn recover_authorized(
+        &mut self,
+        mut store: Box<dyn ManagerStore>,
+        controller: &mut dyn RuntimeAuthorizationController,
+        credential_invalidator: &mut dyn CredentialInvalidator,
+        failures: &mut BTreeMap<u64, AuthorizedRecoveryFailure>,
+    ) -> Result<(), HypervisorError> {
+        let snapshot = store.load().map_err(store_error)?;
+        self.store = Some(store);
+        let Some(snapshot) = snapshot else {
+            return Ok(());
+        };
+        snapshot.validate().map_err(store_error)?;
+
+        // Nothing in this loop may return early: a later VM could be unauthorized.
+        for persisted in &snapshot.vms {
+            let state = if matches!(persisted.state, VmState::Stopped | VmState::Failed) {
+                persisted.state
+            } else {
+                let (state, failure) =
+                    self.recover_active_vm(persisted, controller, credential_invalidator);
+                if failure != AuthorizedRecoveryFailure::default() {
+                    failures.insert(persisted.vm_id, failure);
+                }
+                state
+            };
+            self.vms
+                .insert(persisted.vm_id, ManagedVm::restored(persisted, state));
+        }
+
+        for (vm_id, vm) in &self.vms {
+            if matches!(vm.state, VmState::Running | VmState::Stopping) {
+                self.resources
+                    .reserve(*vm_id, vm.config)
+                    .map_err(HypervisorError::Reservation)?;
+            }
+        }
+        if self.snapshot() != snapshot {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    /// Enforces the current decision on one persisted active VM and returns the
+    /// state it recovers to.
+    fn recover_active_vm(
+        &mut self,
+        persisted: &VmSnapshot,
+        controller: &mut dyn RuntimeAuthorizationController,
+        credential_invalidator: &mut dyn CredentialInvalidator,
+    ) -> (VmState, AuthorizedRecoveryFailure) {
+        let vm_id = persisted.vm_id;
+        // The liveness check may block, so the decision is read after it.
+        let liveness = self.backend.check_running(vm_id);
+        let decision = controller.decision(vm_id);
+        let authorized = decision == Ok(AuthorizationDecision::Valid);
+        let mut failure = AuthorizedRecoveryFailure::default();
+        if decision == Ok(AuthorizationDecision::Revoked) {
+            failure.credential_invalidation = credential_invalidator.invalidate(vm_id).err();
+        }
+        failure.authorization_check = decision.err();
+
+        let stopping = persisted.state == VmState::Stopping;
+        let state = match liveness {
+            Ok(false) if stopping => VmState::Stopped,
+            Ok(false) => VmState::Failed,
+            Ok(true) if authorized && self.can_keep_running(persisted) => {
+                if stopping {
+                    VmState::Stopping
+                } else {
+                    VmState::Running
+                }
+            }
+            liveness => {
+                failure.liveness_check = liveness.err();
+                match self.backend.stop_immediately(vm_id) {
+                    Ok(()) if authorized => VmState::Failed,
+                    Ok(()) => VmState::Stopped,
+                    Err(error) => {
+                        failure.vm_shutdown = Some(error);
+                        VmState::Stopping
+                    }
+                }
+            }
+        };
+        (state, failure)
+    }
+
     fn recover(
         mut manager: Self,
         mut store: Box<dyn ManagerStore>,
@@ -390,17 +614,9 @@ impl<B: VmBackend> HypervisorManager<B> {
                     .reserve(persisted.vm_id, persisted.config)
                     .map_err(HypervisorError::Reservation)?;
             }
-            manager.vms.insert(
-                persisted.vm_id,
-                ManagedVm {
-                    config: persisted.config,
-                    profile: persisted.profile,
-                    state,
-                    storage_attachments: persisted.storage_attachments.clone(),
-                    network_attachments: persisted.network_attachments.clone(),
-                    device_assignments: persisted.device_assignments.clone(),
-                },
-            );
+            manager
+                .vms
+                .insert(persisted.vm_id, ManagedVm::restored(persisted, state));
         }
 
         if manager.snapshot() != snapshot {
@@ -422,7 +638,7 @@ impl<B: VmBackend> HypervisorManager<B> {
                 .is_ok()
             && self
                 .backend
-                .validate_devices(vm.vm_id, &vm.device_assignments)
+                .validate_device_configuration(vm.vm_id, &vm.device_assignments)
                 .is_ok()
             && admit_devices(
                 self.device_ledger.as_deref(),
@@ -826,6 +1042,33 @@ impl<B: VmBackend> HypervisorManager<B> {
         }
     }
 
+    /// Starts a registered VM only if the controller currently reports
+    /// [`AuthorizationDecision::Valid`] for it.
+    ///
+    /// The controller is asked once, before anything else. Any other decision or a
+    /// controller error returns without reserving resources, saving intent, or
+    /// calling the backend. A valid decision continues with [`Self::start`],
+    /// including its admission policy.
+    ///
+    /// This guards only calls to this method: [`Self::start`] does not consult a
+    /// controller. The decision is not checked again, so a lease can end while the
+    /// start is in progress. A refusal does not stop a VM that is already active
+    /// or invalidate credentials. Keep scheduling [`Self::reconcile_authorization`]
+    /// for both.
+    pub fn start_authorized(
+        &mut self,
+        vm_id: u64,
+        controller: &mut dyn RuntimeAuthorizationController,
+    ) -> Result<(), AuthorizedStartError> {
+        match controller.decision(vm_id) {
+            Ok(AuthorizationDecision::Valid) => {
+                self.start(vm_id).map_err(AuthorizedStartError::Start)
+            }
+            Ok(decision) => Err(AuthorizedStartError::Denied(decision)),
+            Err(error) => Err(AuthorizedStartError::Controller(error)),
+        }
+    }
+
     /// Stops a running VM. A failed backend stop remains reserved and can be retried.
     pub fn stop(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
         let vm = self
@@ -869,7 +1112,8 @@ impl<B: VmBackend> HypervisorManager<B> {
     /// Stops a VM without allowing a guest shutdown grace period.
     ///
     /// This operation is intended for explicit security revocation and lease
-    /// expiry. It persists the stop intent before the backend effect and keeps
+    /// expiry. It records stop intent before the backend effect when possible,
+    /// but still attempts an immediate stop if that persistence fails. It keeps
     /// resource reservations if the backend cannot confirm that the VM stopped.
     pub fn stop_immediately(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
         let state = self
@@ -880,15 +1124,11 @@ impl<B: VmBackend> HypervisorManager<B> {
         if matches!(state, VmState::Stopped | VmState::Failed) {
             return Ok(());
         }
-        let previous_state = state;
-        if state == VmState::Running {
+        let intent_persistence_error = if state == VmState::Running {
             let stopping =
                 transition(state, VmEvent::StopRequested).map_err(HypervisorError::Lifecycle)?;
             self.vms.get_mut(&vm_id).expect("VM checked above").state = stopping;
-            if let Err(error) = self.persist() {
-                self.vms.get_mut(&vm_id).expect("VM checked above").state = previous_state;
-                return Err(error);
-            }
+            self.persist().err()
         } else if state != VmState::Stopping {
             return Err(HypervisorError::Lifecycle(
                 LifecycleError::InvalidTransition {
@@ -896,11 +1136,19 @@ impl<B: VmBackend> HypervisorManager<B> {
                     event: VmEvent::StopRequested,
                 },
             ));
-        }
+        } else {
+            None
+        };
 
-        self.backend
-            .stop_immediately(vm_id)
-            .map_err(HypervisorError::Backend)?;
+        if let Err(backend_error) = self.backend.stop_immediately(vm_id) {
+            let message = match intent_persistence_error {
+                Some(store_error) => {
+                    format!("{backend_error}; stop intent persistence also failed: {store_error}")
+                }
+                None => backend_error,
+            };
+            return Err(HypervisorError::Backend(message));
+        }
         self.resources
             .release(vm_id)
             .map_err(HypervisorError::Reservation)?;
