@@ -118,6 +118,8 @@ pub fn validate_isolation_profile(
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+pub(crate) use linux::parse_pci_address;
+#[cfg(target_os = "linux")]
 pub use linux::{
     IommuGroupInfo, KernelFeatureState, LinuxHostProbe, LinuxHostSnapshot, PciDeviceInfo,
     ProbeStatus, TpmDeviceInfo,

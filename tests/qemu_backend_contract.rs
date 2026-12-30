@@ -143,9 +143,9 @@ fn builds_multiple_disks_and_user_or_tap_network_devices() {
         .iter()
         .any(|arg| arg.contains("node-name=data-disk,file=data-file,read-only=on")));
     assert!(args.iter().any(|arg| arg == "user,id=nat0"));
-    assert!(args.iter().any(|arg| {
-        arg == "tap,id=bridge0,ifname=tap0,script=/dev/null,downscript=/dev/null,vhost=on"
-    }));
+    assert!(args
+        .iter()
+        .any(|arg| arg == "tap,id=bridge0,ifname=tap0,script=no,downscript=no,vhost=on"));
     assert!(args
         .iter()
         .any(|arg| arg == "virtio-net-pci,netdev=bridge0,id=bridge0"));
@@ -891,6 +891,47 @@ fn qemu_backend_rejects_device_assignment_before_launch() {
     let error = backend.validate_devices(91, &devices).unwrap_err();
 
     assert!(error.contains("QEMU device assignment is not configured"));
+}
+
+#[test]
+fn qemu_backend_refuses_one_physical_function_configured_for_two_vms() {
+    use fole::qemu::{QemuVfioFunctionConfig, QemuVfioGroupConfig};
+
+    let mut backend = fole::qemu::QemuBackend::new(PathBuf::from("/tmp/fole-qemu-vfio-owner"));
+    let launch = |name: &str| QemuLaunchConfig {
+        executable: PathBuf::from("qemu-system-x86_64"),
+        machine: "q35".into(),
+        cpu: name.into(),
+        accelerator: QemuAccelerator::Kvm,
+        disks: Vec::new(),
+        networks: Vec::new(),
+    };
+    let groups = |inventory_id: &str, guest_id: &str| {
+        vec![QemuVfioGroupConfig {
+            device_id: inventory_id.into(),
+            id: guest_id.into(),
+            functions: vec![QemuVfioFunctionConfig {
+                bdf: "ffff:ff:1f.7".into(),
+                vendor_id: 0x1234,
+                device_id: 0x5678,
+            }],
+        }]
+    };
+
+    backend
+        .configure_vm_with_vfio_groups(94, launch("host"), groups("gpu-a", "gpu0"))
+        .unwrap();
+    let result = backend.configure_vm_with_vfio_groups(95, launch("host"), groups("gpu-b", "gpu1"));
+
+    assert!(matches!(
+        result,
+        Err(
+            fole::qemu::QemuBackendError::VfioFunctionAlreadyConfigured {
+                owner_vm_id: 94,
+                ..
+            }
+        )
+    ));
 }
 
 #[test]

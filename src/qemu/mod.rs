@@ -105,6 +105,8 @@ pub struct QemuBindings<'a> {
     pub devices: &'a [DeviceAssignment],
     /// Inherited disks, matched to `storage` with `QemuLaunchConfig::disks`.
     pub inherited_disks: &'a [QemuInheritedDiskConfig],
+    /// Planned physical PCI functions. Each group is matched to `devices`.
+    pub vfio: Option<&'a QemuVfioPlan>,
 }
 
 /// Host-side network transport used by one QEMU network device.
@@ -270,6 +272,8 @@ pub enum QemuConfigError {
     InvalidVhostUserSocket(String),
     /// Backend socket of this guest device already serves another device.
     DuplicateVhostUserSocket(String),
+    /// Machine type is not a Q35 machine, which VFIO devices need.
+    UnsupportedVfioMachine(String),
     /// VirtIO ID and queue settings must be supplied together and be nonzero.
     InvalidVhostUserQueueConfig(String),
     /// Firmware path is not absolute UTF-8, contains control/bidi characters, or has no filename component.
@@ -328,6 +332,7 @@ pub fn build_arguments(
         None,
         &[],
         &[],
+        &[],
         None,
         QemuDisplay::None,
     )
@@ -346,6 +351,7 @@ pub fn build_arguments_for_storage(
         qmp_path,
         Some(storage),
         None,
+        &[],
         &[],
         &[],
         None,
@@ -384,6 +390,7 @@ pub fn build_arguments_for_devices(
             vhost_user_devices,
             devices,
             inherited_disks: &[],
+            vfio: None,
         },
     )
 }
@@ -440,7 +447,13 @@ pub fn build_arguments_for_bindings_with_firmware_and_display(
     firmware: Option<&QemuFirmwareConfig>,
     display: QemuDisplay,
 ) -> Result<Vec<OsString>, QemuConfigError> {
-    validate_devices_for_launch(launch, bindings.vhost_user_devices, bindings.devices)?;
+    let vfio_groups = bindings.vfio.map_or(&[][..], |plan| &plan.groups);
+    validate_devices_for_launch(
+        launch,
+        bindings.vhost_user_devices,
+        vfio_groups,
+        bindings.devices,
+    )?;
     build_arguments_inner(
         launch,
         resources,
@@ -448,6 +461,7 @@ pub fn build_arguments_for_bindings_with_firmware_and_display(
         Some(bindings.storage),
         Some(bindings.networks),
         bindings.vhost_user_devices,
+        vfio_groups,
         bindings.inherited_disks,
         firmware,
         display,
@@ -462,6 +476,7 @@ fn build_arguments_inner(
     storage: Option<&[StorageAttachment]>,
     networks: Option<&[NetworkAttachment]>,
     vhost_user_devices: &[QemuVhostUserDeviceConfig],
+    vfio_groups: &[QemuVfioGroupConfig],
     inherited_disks: &[QemuInheritedDiskConfig],
     firmware: Option<&QemuFirmwareConfig>,
     display: QemuDisplay,
@@ -529,6 +544,17 @@ fn build_arguments_inner(
                 return Err(QemuConfigError::DuplicateDeviceId(id));
             }
             ids.insert(id);
+        }
+    }
+
+    for group in vfio_groups {
+        for index in 0..group.functions.len() {
+            let id = vfio_function_id(group, index);
+            for id in [id.clone(), format!("{id}-port")] {
+                if !ids.insert(id.clone()) {
+                    return Err(QemuConfigError::DuplicateDeviceId(id));
+                }
+            }
         }
     }
 
@@ -636,7 +662,7 @@ fn build_arguments_inner(
         let netdev = match &network.backend {
             QemuNetworkBackend::User => format!("user,id={}", network.id),
             QemuNetworkBackend::Tap { interface, vhost } => format!(
-                "tap,id={},ifname={interface},script=/dev/null,downscript=/dev/null,vhost={}",
+                "tap,id={},ifname={interface},script=no,downscript=no,vhost={}",
                 network.id,
                 if *vhost { "on" } else { "off" }
             ),
@@ -689,11 +715,31 @@ fn build_arguments_inner(
             format!("{model},chardev={id}-chardev,id={id},bus={id}-port{queue_options}").into(),
         ]);
     }
+    // Root port chassis numbers continue after those of the vhost-user devices.
+    let mut chassis = vhost_user_devices.len();
+    for group in vfio_groups {
+        for (index, function) in group.functions.iter().enumerate() {
+            let id = vfio_function_id(group, index);
+            let bdf = &function.bdf;
+            chassis += 1;
+            arguments.extend([
+                "-device".into(),
+                format!("pcie-root-port,id={id}-port,bus=pcie.0,chassis={chassis}").into(),
+                "-device".into(),
+                format!("vfio-pci,host={bdf},id={id},bus={id}-port").into(),
+            ]);
+        }
+    }
     arguments.extend([
         "-qmp".into(),
         format!("unix:{qmp_path},server=on,wait=off").into(),
     ]);
     Ok(arguments)
+}
+
+/// Names one planned function by its position in the address-ordered group.
+fn vfio_function_id(group: &QemuVfioGroupConfig, index: usize) -> String {
+    format!("{}-fn{index}", group.id)
 }
 
 /// The guest maps unit 0, the code, at the reset vector and unit 1 below it.
@@ -798,6 +844,7 @@ fn validate_network_for_launch(
 fn validate_devices_for_launch(
     launch: &QemuLaunchConfig,
     configured: &[QemuVhostUserDeviceConfig],
+    vfio_groups: &[QemuVfioGroupConfig],
     assignments: &[DeviceAssignment],
 ) -> Result<(), QemuConfigError> {
     validate_device_assignments(assignments).map_err(QemuConfigError::InvalidDeviceAssignments)?;
@@ -805,9 +852,11 @@ fn validate_devices_for_launch(
     let all_configured = assignments.iter().all(|assignment| {
         configured.iter().any(|device| {
             device.device_id == assignment.device_id && device.id == assignment.guest_device_id
+        }) || vfio_groups.iter().any(|group| {
+            group.device_id == assignment.device_id && group.id == assignment.guest_device_id
         })
     });
-    if configured.len() != assignments.len() || !all_configured {
+    if configured.len() + vfio_groups.len() != assignments.len() || !all_configured {
         return Err(QemuConfigError::DeviceAssignmentMismatch);
     }
     let mut sockets = std::collections::BTreeSet::new();
@@ -854,16 +903,30 @@ fn validate_devices_for_launch(
             ));
         }
     }
+    if !vfio_groups.is_empty() {
+        validate_name(&launch.machine).map_err(|_| QemuConfigError::InvalidMachine)?;
+        if !is_q35(&launch.machine) {
+            return Err(QemuConfigError::UnsupportedVfioMachine(
+                launch.machine.clone(),
+            ));
+        }
+    }
     Ok(())
 }
 
+fn is_q35(machine: &str) -> bool {
+    machine == "q35"
+        || machine
+            .strip_prefix("pc-q35-")
+            .is_some_and(|version| !version.is_empty())
+}
+
 fn supports_vhost_user_devices(machine: &str) -> bool {
-    matches!(machine, "q35" | "virt" | "sbsa-ref")
-        || ["pc-q35-", "virt-"].iter().any(|prefix| {
-            machine
-                .strip_prefix(prefix)
-                .is_some_and(|version| !version.is_empty())
-        })
+    is_q35(machine)
+        || matches!(machine, "virt" | "sbsa-ref")
+        || machine
+            .strip_prefix("virt-")
+            .is_some_and(|version| !version.is_empty())
 }
 
 fn vhost_user_socket(device: &QemuVhostUserDeviceConfig) -> Result<&str, QemuConfigError> {
@@ -893,6 +956,10 @@ fn validate_name(value: &str) -> Result<(), ()> {
 mod backend;
 mod inherited_disk;
 mod qmp;
+mod vfio;
 pub use backend::{QemuBackend, QemuBackendError};
 use inherited_disk::validate_inherited_disks;
 pub use inherited_disk::{parse_inherited_disk_map, verify_inherited_disks};
+#[cfg(target_os = "linux")]
+pub use vfio::plan_vfio_groups;
+pub use vfio::{QemuVfioFunctionConfig, QemuVfioGroupConfig, QemuVfioPlan, QemuVfioPlanError};

@@ -422,7 +422,7 @@ fn read_pci_devices(path: &Path) -> (ProbeStatus, Vec<PciDeviceInfo>) {
 }
 
 /// Parses a canonical kernel PCI address into its numeric sort key.
-fn parse_pci_address(name: &str) -> Option<(u32, u8, u8, u8)> {
+pub(crate) fn parse_pci_address(name: &str) -> Option<(u32, u8, u8, u8)> {
     let (domain, rest) = name.split_once(':')?;
     let (bus, rest) = rest.split_once(':')?;
     let (device, function) = rest.split_once('.')?;

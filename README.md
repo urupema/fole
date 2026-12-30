@@ -22,6 +22,8 @@ communication with hypervisors. Project-specific admission, workload policy,
 network topology, and user interfaces belong to their consumers. The QEMU
 adapter accepts user-mode networking or a tap interface already prepared by
 the consumer. It does not create bridges or change host network configuration.
+For TAP it passes `script=no` and `downscript=no`, so QEMU does not execute
+host-side setup commands.
 
 The library validates VM resource requests, tracks CPU and memory reservations
 against caller-supplied capacity, and coordinates VM start and stop through a
@@ -30,6 +32,12 @@ check every start request before it persists intent, reserves resources, or
 contacts the backend. This hook is a preflight decision only. It does not
 monitor authorization expiry. A consumer-provided `RuntimeAuthorizationController`
 returns `Valid`, `Expired`, or `Revoked` decisions when the manager checks it.
+`HypervisorManager::start_authorized` starts a VM only when that decision is
+`Valid`. Calls to `start` do not consult a controller, so consumers that need this
+check must use `start_authorized` for every start.
+After a manager restart, `HypervisorManager::with_store_and_authorization` applies
+the same rule to VMs that were active: without a `Valid` decision they are stopped
+before the manager is returned. `with_store` does not consult a controller.
 Expiry triggers immediate shutdown, and revocation invalidates consumer-owned
 credentials before immediate shutdown. `LeaseAuthorizationController` keeps
 an authenticated consumer-installed lease valid during an outage only until a
@@ -73,7 +81,10 @@ runtime directory should have a single active manager.
 
 The store contains lifecycle metadata, not guest disks or secrets. A consumer
 must configure backend-specific launch data before passing the backend to
-`HypervisorManager::with_store`. Storage attachments use consumer-owned volume
+`HypervisorManager::with_store` or `with_store_and_authorization`. The second one
+returns the manager together with `failures`, which names every VM whose liveness,
+authorization, credential invalidation, or stop could not be confirmed. Check it
+before treating recovery as complete. Storage attachments use consumer-owned volume
 IDs and guest device IDs. Configure attachments while a VM is stopped. One
 manager refuses to assign a volume ID to two VMs, even read-only. At
 launch, adapters verify that their configured devices match the manager's
@@ -204,6 +215,28 @@ only way to detach that model. Successful removal says nothing about guest
 checkpoints, backend process shutdown, GPU memory clearing or reset, safe host
 reuse, or confidentiality. It does not update persisted assignments or the
 preemption ledger, and is not enough to call `confirm_quiesced`.
+
+On Linux, `qemu::plan_vfio_groups` checks physical PCI functions against a
+`LinuxHostProbe` snapshot, and `QemuBindings::vfio` adds the plan to the
+generated QEMU arguments. `QemuBackend` rechecks the live inventory at device
+validation and immediately before constructing launch arguments. Each
+`QemuVfioGroupConfig` represents one whole IOMMU group and matches one device
+assignment. It lists every function's PCI address and expected vendor and
+device IDs. Planning refuses partial inventories, unlisted group members,
+groups that contain a PCI bridge, unexpected identities, and functions not
+already bound to `vfio-pci`. Only `q35` and `pc-q35-*` machines are accepted.
+
+`QemuBackend::configure_vm_with_vfio_groups` accepts the consumer's complete
+group configuration. Device validation reads the live Linux PCI/IOMMU inventory
+and checks every function and its `vfio-pci` binding. The start path checks the
+inventory again immediately before argument construction. Each group must match
+one persisted device assignment. Fole does not bind or unbind drivers, reserve
+devices from other host processes, or reset devices. Its manager assignment is
+separate from Linux driver ownership. These checks prove no DMA isolation, GPU
+isolation, working reset, cleared device memory, or confidentiality. Contract
+tests use synthetic snapshots and verify the launch path with a live host probe.
+No physical device was passed through, and the recheck still has a race before
+QEMU opens it.
 
 ## Basic use
 

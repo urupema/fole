@@ -42,6 +42,7 @@ directory or state file are not coordinated. Resource accounting currently
 covers vCPU and memory requests. Physical GPU/PCI passthrough and host bridge
 creation remain outside this foundational slice. QEMU supports
 multiple block devices plus user networking or a pre-existing tap interface.
+QEMU tap arguments explicitly disable host scripts and downscripts.
 Other backend adapters remain outside this slice. The compiling
 usage example lives in `examples/qemu_manager.rs`.
 
@@ -404,8 +405,8 @@ runtime contract are in `docs/architecture.md`, phase 4.
 Evidence:
 
 - `src/manager.rs`: start, stop, and reconciliation all need `&mut self`. The
-  batch is serial in VM ID order. `stop_immediately` returns before the backend
-  call when saving the stop intent fails.
+  batch is serial in VM ID order. Immediate stop now attempts the backend even
+  when saving stop intent fails, as covered by the current regression slice.
 - `src/qemu/backend.rs`: start waits up to five seconds for QMP, plus any
   connection attempt in progress. Graceful stop waits 30 seconds by default, then
   up to about five more. A detached process that ignores QMP cannot be killed.
@@ -904,3 +905,116 @@ check, clippy, and doc commands passed.
 Limits: no display was opened. The builder adds no guest video device, and does not
 check that QEMU, a graphical session, or a terminal supports the display. `QemuBackend`
 still launches with `-display none`.
+
+## Current slice — start gated by runtime authorization
+
+Contract: `HypervisorManager::start_authorized` starts a VM only when its
+`RuntimeAuthorizationController` returns `Valid`. A missing, expired, or revoked lease
+or a controller error never reaches `VmBackend::start` and leaves state and reservations
+unchanged. `AuthorizedStartError` separates `Controller`, `Denied`, and `Start`. The
+existing `start` is unchanged.
+
+Files: `src/manager.rs`, `tests/authorization_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: `cargo test --locked --offline --test authorization_contract` first failed to
+compile because the API did not exist. With a stub that ignored the controller, six of
+the eight new tests failed, including every refusal test. With a stub that always
+returned a controller error, all eight failed.
+
+GREEN: all 15 tests in that suite pass. The full suite passed 313 tests with
+`FOLE_QEMU_BINARY` set. The firmware and fork variables were not set, so those real
+QEMU tests were skipped. The fmt, check, clippy, and doc commands passed.
+
+Limits: the check is opt-in, because `start` does not consult a controller. The decision
+is read once, so a lease can end during the start. `LeaseAuthorizationController`
+reports a missing lease as `Expired`, so the error does not tell them apart.
+
+## Current slice — immediate stop despite state-store failure
+
+Contract: security-driven immediate stop still reaches the backend if persisting the
+`Stopping` intent fails. If backend stop succeeds, the manager releases reservations,
+records `Stopped`, and attempts to persist the final state. If backend stop fails, the
+VM remains `Stopping` and reserved for retry, and the returned error includes the
+failed intent write when one occurred.
+
+Files: `src/manager.rs`, `tests/persistence_contract.rs`, `.aicp`, and this record.
+
+RED: the regression test passed through the existing failing-store path, then failed
+because the backend still reported the VM active after `stop_immediately` returned.
+
+GREEN: both new persistence regressions and the updated device-preemption regression
+pass. The full offline suite passes 315 tests; `cargo fmt --all -- --check`,
+`cargo clippy --locked --offline --all-targets -- -D warnings`, and `git diff --check`
+also pass.
+
+Limits: this addresses failure while stopping an already-running VM. Fole still has no
+host supervisor that continuously checks lease expiry, and the Urupema OS runtime does
+not yet use this manager authorization API. Authorization on startup is covered by the
+next slice.
+
+## Current slice — recovery gated by runtime authorization
+
+Contract: `HypervisorManager::with_store_and_authorization` keeps a persisted active VM
+running only if its controller returns `Valid`. Any other decision or a controller error
+stops the VM immediately before the manager is returned. Revocation invalidates
+credentials first, and a failed invalidation does not prevent the stop. Unknown liveness
+is also stopped, even when authorized. An unconfirmed stop stays `Stopping` and reserved.
+`with_store` and `with_store_and_device_ledger` keep their behavior.
+
+API choices: the call returns `AuthorizedRecovery { manager, failures }`, not only a
+manager or an error, because an error would drop the only handle that can retry a failed
+stop. `AuthorizedRecoveryError` means that no manager exists and carries the failures met
+so far. The device ledger is an optional argument, because it cannot be installed after
+recovery while a VM with devices is active.
+
+Files: `src/manager.rs`, `tests/authorized_recovery_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: `cargo test --locked --offline --test authorized_recovery_contract` ran against a
+stub that delegated to ordinary recovery. Ten of 14 tests failed, including every test of
+a missing, expired, or revoked authorization. The four that passed cover behavior shared
+with ordinary recovery.
+
+GREEN: all 14 pass. A real QEMU test was added after the implementation, so it has no RED
+run. It fails if the binary is not QEMU. The full suite passed 330 tests with
+`FOLE_QEMU_BINARY` set. The firmware and fork variables were not set, so those real QEMU
+tests were skipped. The fmt, check, clippy, and doc commands passed.
+
+Limits: each decision is read once, so a lease can end later in the pass. Records
+persisted as `Stopped` or `Failed` are not checked, so consumers should still run
+`reconcile_all_authorization` for their revocations. A failed credential invalidation is
+reported but not persisted. With QEMU, every VM denied at recovery is detached: it is told
+to quit, but its exit cannot be confirmed, so it stays `Stopping` until an operator repairs
+the state. Backend, controller, and invalidator calls have no time limit.
+
+## VFIO backend launch integration
+
+Contract: `configure_vm_with_vfio_groups` stores whole IOMMU groups, listed by PCI
+address and expected vendor and device IDs. Device validation reads the live Linux
+PCI/IOMMU inventory and checks every function and its `vfio-pci` binding. The start
+path checks the inventory again immediately before argument construction. Each group
+must match one persisted device assignment. The resulting `QemuVfioPlan` is passed
+through `QemuBindings::vfio` to the argument builder.
+
+Files: `src/qemu/vfio.rs`, `src/qemu/mod.rs`, `src/qemu/backend.rs`, `src/capabilities.rs`,
+`src/capabilities/linux.rs`, `tests/qemu_vfio_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: the backend integration regression failed to compile because
+`configure_vm_with_vfio_groups` did not exist. After implementation, the focused
+backend regression passed and refused an impossible configured PCI address against
+the live host inventory.
+
+GREEN: all 20 VFIO planner and argument tests pass, the backend launch and
+cross-VM duplicate-function regressions pass, and a deterministic snapshot test
+proves recovery does not depend on a transient live inventory read. The full
+offline suite passes with the system QEMU binary configured. `cargo fmt --all
+-- --check`, Clippy with warnings denied, generated docs, and `git diff --check`
+pass.
+
+Limits: no driver binding, sysfs writes, device reset, or verified physical device
+launch. Groups with any bridge are refused. The backend refreshes inventory before
+launch, but the state can still change before QEMU opens the device. QEMU 11.1.4
+parsed the device syntax with a nonexistent host address. Nothing here shows GPU
+isolation, safe host/device switching, or confidentiality.

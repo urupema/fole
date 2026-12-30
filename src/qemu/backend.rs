@@ -6,14 +6,21 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
 };
 
+#[cfg(target_os = "linux")]
+use super::plan_vfio_groups;
 use super::{
     build_arguments_for_bindings_with_firmware, firmware_arguments,
     inherited_disk::{any_would_be_inherited, validate_inherited_disks},
     qmp::{QmpConnectError, QmpError, QmpSession},
     validate_devices_for_launch, validate_network_for_launch, validate_storage_for_launch,
     verify_inherited_disks, QemuBindings, QemuConfigError, QemuFirmwareConfig,
-    QemuInheritedDiskConfig, QemuLaunchConfig, QemuVhostUserDeviceConfig,
+    QemuInheritedDiskConfig, QemuLaunchConfig, QemuVfioGroupConfig, QemuVfioPlan,
+    QemuVhostUserDeviceConfig,
 };
+#[cfg(target_os = "linux")]
+use crate::capabilities::LinuxHostProbe;
+#[cfg(all(test, target_os = "linux"))]
+use crate::capabilities::LinuxHostSnapshot;
 use crate::network::NetworkAttachment;
 use crate::{
     capabilities::IsolationProfile, device::DeviceAssignment, storage::StorageAttachment, VmConfig,
@@ -64,6 +71,8 @@ pub enum QemuBackendError {
     UnknownVm { vm_id: u64 },
     /// A live QEMU process already owns this VM identity.
     AlreadyRunning { vm_id: u64 },
+    /// A physical PCI function is already configured for another VM.
+    VfioFunctionAlreadyConfigured { bdf: String, owner_vm_id: u64 },
     /// A QMP socket path is occupied by an unexpected filesystem entry.
     RuntimePathExists(PathBuf),
     /// A runtime path is not a safe directory or socket location.
@@ -138,6 +147,9 @@ pub struct QemuBackend {
     runtime_directory: PathBuf,
     configurations: std::collections::BTreeMap<u64, QemuLaunchConfig>,
     vhost_user_devices: std::collections::BTreeMap<u64, Vec<QemuVhostUserDeviceConfig>>,
+    vfio_groups: std::collections::BTreeMap<u64, Vec<QemuVfioGroupConfig>>,
+    #[cfg(all(test, target_os = "linux"))]
+    vfio_test_snapshot: Option<LinuxHostSnapshot>,
     inherited_disks: std::collections::BTreeMap<u64, Vec<QemuInheritedDiskConfig>>,
     firmware: std::collections::BTreeMap<u64, QemuFirmwareConfig>,
     processes: std::collections::BTreeMap<u64, ManagedProcess>,
@@ -153,6 +165,9 @@ impl QemuBackend {
             runtime_directory,
             configurations: std::collections::BTreeMap::new(),
             vhost_user_devices: std::collections::BTreeMap::new(),
+            vfio_groups: std::collections::BTreeMap::new(),
+            #[cfg(all(test, target_os = "linux"))]
+            vfio_test_snapshot: None,
             inherited_disks: std::collections::BTreeMap::new(),
             firmware: std::collections::BTreeMap::new(),
             processes: std::collections::BTreeMap::new(),
@@ -195,6 +210,45 @@ impl QemuBackend {
     ) -> Result<(), QemuBackendError> {
         self.configure_vm(vm_id, config)?;
         self.vhost_user_devices.insert(vm_id, devices);
+        Ok(())
+    }
+
+    /// Associates a VM with host PCI functions to pass through as complete IOMMU groups.
+    ///
+    /// Every start re-reads the live Linux PCI and IOMMU inventory, checks that each
+    /// configured group is complete and bound to `vfio-pci`, and matches each group
+    /// to the persisted device assignment before constructing QEMU arguments. This
+    /// does not bind or detach a driver, reserve the device from other host processes,
+    /// or prove DMA isolation. The consumer must safely prepare the device before
+    /// launch and restore it after confirmed guest shutdown.
+    pub fn configure_vm_with_vfio_groups(
+        &mut self,
+        vm_id: u64,
+        config: QemuLaunchConfig,
+        groups: Vec<QemuVfioGroupConfig>,
+    ) -> Result<(), QemuBackendError> {
+        for group in &groups {
+            for function in &group.functions {
+                if let Some((&owner_vm_id, _)) =
+                    self.vfio_groups.iter().find(|(owner_vm_id, assigned)| {
+                        **owner_vm_id != vm_id
+                            && assigned.iter().any(|group| {
+                                group
+                                    .functions
+                                    .iter()
+                                    .any(|assigned| assigned.bdf == function.bdf)
+                            })
+                    })
+                {
+                    return Err(QemuBackendError::VfioFunctionAlreadyConfigured {
+                        bdf: function.bdf.clone(),
+                        owner_vm_id,
+                    });
+                }
+            }
+        }
+        self.configure_vm(vm_id, config)?;
+        self.vfio_groups.insert(vm_id, groups);
         Ok(())
     }
 
@@ -287,6 +341,30 @@ impl QemuBackend {
 
     fn inherited_disks_for(&self, vm_id: u64) -> &[QemuInheritedDiskConfig] {
         self.inherited_disks.get(&vm_id).map_or(&[], Vec::as_slice)
+    }
+
+    fn vfio_plan_for(&self, vm_id: u64) -> Result<Option<QemuVfioPlan>, String> {
+        let groups = self.vfio_groups.get(&vm_id).map_or(&[][..], Vec::as_slice);
+        if groups.is_empty() {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(test)]
+            let snapshot = self
+                .vfio_test_snapshot
+                .clone()
+                .unwrap_or_else(|| LinuxHostProbe::system().inspect());
+            #[cfg(not(test))]
+            let snapshot = LinuxHostProbe::system().inspect();
+            plan_vfio_groups(groups, &snapshot)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("physical PCI assignment requires a Linux host".into())
+        }
     }
 
     /// Checks that QEMU would receive this VM's disk descriptors and no other VM's.
@@ -616,13 +694,17 @@ impl crate::manager::VmBackend for QemuBackend {
 
     fn validate_devices(&self, vm_id: u64, devices: &[DeviceAssignment]) -> Result<(), String> {
         let configured = self.vhost_user_devices_for(vm_id);
-        if !configured.is_empty() {
+        let groups = self.vfio_groups.get(&vm_id).map_or(&[][..], Vec::as_slice);
+        let plan = self.vfio_plan_for(vm_id)?;
+        let planned_groups = plan.as_ref().map_or(&[][..], |plan| &plan.groups);
+        if !configured.is_empty() || !groups.is_empty() {
             let launch = self
                 .configurations
                 .get(&vm_id)
                 .ok_or_else(|| QemuBackendError::UnknownVm { vm_id }.to_string())?;
-            return validate_devices_for_launch(launch, configured, devices)
-                .map_err(|error| error.to_string());
+            validate_devices_for_launch(launch, configured, planned_groups, devices)
+                .map_err(|error| error.to_string())?;
+            return Ok(());
         }
         if devices.is_empty() {
             return Ok(());
@@ -631,6 +713,28 @@ impl crate::manager::VmBackend for QemuBackend {
             return Err(QemuBackendError::UnknownVm { vm_id }.to_string());
         }
         Err("QEMU device assignment is not configured by this backend".into())
+    }
+
+    fn validate_device_configuration(
+        &self,
+        vm_id: u64,
+        devices: &[DeviceAssignment],
+    ) -> Result<(), String> {
+        let configured = self.vhost_user_devices_for(vm_id);
+        let groups = self.vfio_groups.get(&vm_id).map_or(&[][..], Vec::as_slice);
+        if configured.is_empty() && groups.is_empty() {
+            return if devices.is_empty() {
+                Ok(())
+            } else {
+                Err("QEMU device assignment is not configured by this backend".into())
+            };
+        }
+        let launch = self
+            .configurations
+            .get(&vm_id)
+            .ok_or_else(|| QemuBackendError::UnknownVm { vm_id }.to_string())?;
+        validate_devices_for_launch(launch, configured, groups, devices)
+            .map_err(|error| error.to_string())
     }
 
     fn start(
@@ -650,7 +754,7 @@ impl crate::manager::VmBackend for QemuBackend {
         self.validate_profile(profile)?;
         self.validate_storage(vm_id, storage)?;
         self.validate_network(vm_id, networks)?;
-        self.validate_devices(vm_id, devices)?;
+        self.validate_device_configuration(vm_id, devices)?;
 
         if matches!(
             self.observe(vm_id).map_err(|error| error.to_string())?,
@@ -668,6 +772,12 @@ impl crate::manager::VmBackend for QemuBackend {
         let socket_text = socket
             .to_str()
             .ok_or_else(|| QemuBackendError::InvalidRuntimePath(socket.clone()).to_string())?;
+        // Check the live host immediately before constructing the QEMU command.
+        // The host may still change before QEMU opens the physical functions.
+        let vfio_plan = self.vfio_plan_for(vm_id)?;
+        let groups = vfio_plan.as_ref().map_or(&[][..], |plan| &plan.groups);
+        validate_devices_for_launch(launch, self.vhost_user_devices_for(vm_id), groups, devices)
+            .map_err(|error| error.to_string())?;
         let arguments = build_arguments_for_bindings_with_firmware(
             launch,
             resources,
@@ -678,6 +788,7 @@ impl crate::manager::VmBackend for QemuBackend {
                 vhost_user_devices: self.vhost_user_devices_for(vm_id),
                 devices,
                 inherited_disks: self.inherited_disks_for(vm_id),
+                vfio: vfio_plan.as_ref(),
             },
             self.firmware.get(&vm_id),
         )
@@ -889,6 +1000,7 @@ impl std::error::Error for QemuBackendError {}
 mod tests {
     use super::*;
     use crate::{
+        capabilities::{IommuGroupInfo, KernelFeatureState, PciDeviceInfo, ProbeStatus},
         manager::VmBackend,
         qemu::{DiskFormat, QemuAccelerator, QemuDiskConfig},
         storage::{StorageAccess, StorageRole},
@@ -902,6 +1014,76 @@ mod tests {
     };
 
     const VM: u64 = 1;
+
+    #[cfg(target_os = "linux")]
+    fn vfio_snapshot(pci_inventory: ProbeStatus) -> LinuxHostSnapshot {
+        LinuxHostSnapshot {
+            kvm_device: ProbeStatus::Present,
+            sev: KernelFeatureState::NotReported,
+            sev_snp: KernelFeatureState::NotReported,
+            tdx: KernelFeatureState::NotReported,
+            tpm_inventory: ProbeStatus::Unavailable,
+            tpms: Vec::new(),
+            iommu_inventory: ProbeStatus::Present,
+            iommu_groups: vec![IommuGroupInfo {
+                id: "7".into(),
+                devices: vec!["0000:03:00.0".into()],
+            }],
+            pci_inventory,
+            pci_devices: if pci_inventory == ProbeStatus::Present {
+                vec![PciDeviceInfo {
+                    bdf: "0000:03:00.0".into(),
+                    vendor_id: 0x10de,
+                    device_id: 0x2684,
+                    class: 0x03_0000,
+                    driver: Some("vfio-pci".into()),
+                    iommu_group: Some("7".into()),
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vfio_validation_rechecks_live_inventory_but_recovery_uses_only_configuration() {
+        let runtime = std::env::temp_dir().join(format!("fole-vfio-plan-{}", std::process::id()));
+        let mut backend = QemuBackend::new(runtime);
+        backend
+            .configure_vm_with_vfio_groups(
+                VM,
+                QemuLaunchConfig {
+                    executable: PathBuf::from("qemu-system-x86_64"),
+                    machine: "q35".into(),
+                    cpu: "host".into(),
+                    accelerator: QemuAccelerator::Kvm,
+                    disks: Vec::new(),
+                    networks: Vec::new(),
+                },
+                vec![QemuVfioGroupConfig {
+                    device_id: "host-gpu".into(),
+                    id: "gpu0".into(),
+                    functions: vec![super::super::QemuVfioFunctionConfig {
+                        bdf: "0000:03:00.0".into(),
+                        vendor_id: 0x10de,
+                        device_id: 0x2684,
+                    }],
+                }],
+            )
+            .unwrap();
+        let devices = [DeviceAssignment {
+            device_id: "host-gpu".into(),
+            guest_device_id: "gpu0".into(),
+        }];
+
+        backend.vfio_test_snapshot = Some(vfio_snapshot(ProbeStatus::Present));
+        assert_eq!(backend.validate_devices(VM, &devices), Ok(()));
+
+        backend.vfio_test_snapshot = Some(vfio_snapshot(ProbeStatus::Unreadable));
+        assert_eq!(backend.validate_device_configuration(VM, &devices), Ok(()));
+        assert!(backend.validate_devices(VM, &devices).is_err());
+    }
 
     fn shell(script: &str, argument: &str) {
         let status = Command::new("sh")

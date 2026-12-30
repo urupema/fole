@@ -153,6 +153,37 @@ must authenticate grants before calling `grant_for` and schedule
 bounds. Batch reconciliation checks every registered VM and returns failures
 by VM identity without stopping at the first failure.
 
+`start_authorized` asks the controller once before a start and continues only on
+`Valid`. A refusal or controller error leaves state, reservations, and the backend
+untouched, and `AuthorizedStartError` separates controller errors, denials, and
+start failures. The check is opt-in: `start` does not consult a controller. The
+decision is not repeated, so a lease can end during admission, persistence, or
+backend launch, and reconciliation must catch it. A refusal neither stops an
+active VM nor invalidates credentials.
+
+`with_store_and_authorization` applies the decision during recovery. `with_store`
+and `with_store_and_device_ledger` are unchanged and do not consult a controller.
+For every record persisted as `Starting`, `Running`, or `Stopping`, it checks
+liveness, reads the decision once, and then:
+
+| Decision | Backend reports live | Backend reports exited | Liveness unknown |
+| --- | --- | --- | --- |
+| `Valid` | ordinary recovery rules | ordinary recovery rules | stop, then `Failed` |
+| `Expired` or controller error | stop, then `Stopped` | ordinary recovery rules | stop, then `Stopped` |
+| `Revoked` | invalidate, stop, then `Stopped` | invalidate, then ordinary rules | invalidate, stop, then `Stopped` |
+
+An unconfirmed stop always gives `Stopping` with resources reserved. A failed
+invalidation never prevents the stop. The optional device ledger still applies to
+authorized VMs.
+
+One VM's failure does not end the pass, because a later VM may be unauthorized.
+Failures are returned with the manager instead of replacing it: a bare error would
+drop the only handle that can retry them. `AuthorizedRecoveryError` is reserved for
+a missing manager. A load or validation error means nothing was checked or stopped.
+A reservation or save error comes after every record was checked, carries the
+failures met so far, and leaves the stored records active, so a retry checks them
+again. Records persisted as `Stopped` or `Failed` are not checked.
+
 Expiry uses immediate backend shutdown. Revocation asks the consumer to
 invalidate credentials first, then attempts immediate shutdown even if
 invalidation fails. A controller error also triggers an immediate stop attempt
@@ -189,6 +220,8 @@ even after a normal, successful shutdown:**
 - If an active VM's process is unreachable when a manager restarts, including
   after a host reboot, `with_store` returns an error. That blocks recovery of
   every VM in the store. The saved state is not changed.
+  `with_store_and_authorization` instead attempts a stop, keeps that VM
+  `Stopping` with its resources reserved, and recovers the others.
 - `start` refuses a VM whose socket exists but does not answer. When no socket
   exists and the backend has no earlier record of the VM, `start` proceeds and
   relies on the manager's recorded state.
@@ -207,8 +240,10 @@ fallback.
 
 Acceptance evidence includes tests for valid lease continuity, expiry at the
 monotonic deadline, missing, renewed, zero-duration, and unrepresentable leases, immediate revocation,
-credential invalidation ordering, controller failure, backend stop failure, and
-loss of connectivity until expiry.
+credential invalidation ordering, controller failure, backend stop failure,
+loss of connectivity until expiry, authorized starts that never reach the
+backend without a valid decision, and authorized recovery with each decision,
+failure, and persisted active state.
 
 #### Decision: reconciliation scheduling belongs to the host
 
@@ -230,10 +265,11 @@ that delay:
 - **Unbounded calls.** `decision`, `invalidate`, `ManagerStore::save`, and
   `VmBackend::stop_immediately` have no time limit in their contracts. A batch
   runs them serially in VM ID order, so one slow VM delays all later ones.
-- **Failed stops.** If saving the stop intent fails, `stop_immediately` returns
-  before contacting the backend and the VM keeps running. A detached QEMU
-  process that ignores QMP cannot be killed by the adapter. More frequent
-  polling fixes neither.
+- **Failed stops.** A failed stop-intent write no longer prevents
+  `stop_immediately` from attempting the backend stop. The final stopped state
+  is persisted when the backend confirms shutdown. A detached QEMU process that
+  ignores QMP still cannot be killed by the adapter. More frequent polling
+  fixes neither.
 - **Process loss.** QEMU guests survive the manager process. No in-process timer
   can enforce a deadline after that process exits or hangs.
 
@@ -247,9 +283,10 @@ The host runtime must provide at least the following:
    revocations can proceed.
 2. **Timely wakeups.** Reconcile by the earliest deadline it granted, and
    immediately after a revocation, a VM start, and recovery through `with_store`
-   or `with_store_and_device_ledger`. Neither start nor recovery consults the
-   authorization controller. After a restart, install fresh authenticated grants
-   first, because a missing lease stops the VM. Keep a periodic
+   or `with_store_and_device_ledger`. `start` and those two recovery calls do not
+   consult the authorization controller. `start_authorized` and
+   `with_store_and_authorization` do, once per VM. After a restart, install fresh
+   authenticated grants first, because a missing lease stops the VM. Keep a periodic
    `reconcile_all_authorization` as a fallback.
 3. **Due VMs first.** Call `reconcile_authorization` for VMs known to be due
    before running a batch.
@@ -490,6 +527,8 @@ VM is stopped. Backends validate attachments before launch and during recovery.
 The QEMU adapter matches each configured interface and network ID to the
 persisted attachment. User-mode networking and pre-existing tap interfaces
 remain backend options. They do not imply gateway enforcement or isolation.
+The QEMU adapter disables tap scripts and downscripts in its argument list,
+leaving tap creation and bridge membership to the consumer's host adapter.
 
 Bridge and interface setup remain host-adapter responsibilities. The core does
 not yet model route policy, gateway-only egress, firewall enforcement, or
@@ -629,7 +668,8 @@ After a restart, consumers must, in this order:
 3. Repeat any host demand that is still needed. Old demand identities are invalid.
    A live VM with a demanded device is stopped without a checkpoint period. To
    offer one, place the demand after recovery instead.
-4. Call `with_store_and_device_ledger`. If it returns an error, recovery may be
+4. Call `with_store_and_device_ledger`, or `with_store_and_authorization` with the
+   ledger if running VMs also need a valid authorization. If it returns an error, recovery may be
    incomplete and VMs may still be running unchecked. Fix the cause and retry
    before using any of the devices.
 5. Retry the stop of every VM left in `Stopping`, and establish quiescence through
@@ -683,6 +723,45 @@ Those tests use `q35`. For aarch64, the suite checks generated arguments for
 on `pcie.0`; aarch64 unplug was not tested. No physical GPU or full guest
 operating system was tested.
 
+The QEMU backend accepts physical PCI functions through VFIO on Linux and
+rechecks host inventory before argument construction. Physical hardware launch
+and host-driver handoff are not verified:
+
+- `plan_vfio_groups` checks `QemuVfioGroupConfig` values against one
+  `LinuxHostSnapshot` and returns an opaque `QemuVfioPlan`. The builder accepts
+  only such a plan, in `QemuBindings::vfio`.
+- One config is one whole IOMMU group and one inventory resource. The group is
+  found from the functions' addresses, since group numbers can change between
+  boots. Every group member must be listed, including members that are not PCI
+  functions, so a group with such a member is always refused.
+- A plan is refused if either host inventory is not `Present`, or if a function
+  is unknown, duplicated, outside a listed group, reports other vendor or device
+  IDs, or is not bound to `vfio-pci`.
+- A group that contains any PCI bridge (base class `06`) is refused. This is
+  stricter than the kernel, which can allow a group whose root port keeps its
+  host driver.
+- VFIO groups and vhost-user devices together must match the VM's assignments
+  one-to-one on both inventory and guest IDs. A BDF cannot be configured for
+  two VMs through the same backend instance.
+- Groups and functions are ordered by PCI address. Each function gets the guest
+  ID `<group id>-fn<index>` and its own PCI Express root port. Related functions
+  therefore appear in separate guest slots, not as one multifunction device.
+  The machine must be `q35` or `pc-q35-*`.
+
+`QemuBackend::configure_vm_with_vfio_groups` stores the consumer's complete
+IOMMU-group configuration. Device validation refreshes the Linux PCI/IOMMU
+snapshot, and start refreshes it again immediately before building QEMU's
+arguments. The backend checks that groups match the persisted assignments and
+that every function is still bound to `vfio-pci`. Recovery checks persisted
+configuration without depending on a transient host inventory read. This still
+has a race before QEMU opens the device. Fole does not bind or unbind drivers,
+reserve devices from host processes, write sysfs, or reset devices. It does not coordinate host GPU
+ownership or display switching. A plan is not evidence of DMA or GPU isolation,
+a working reset, cleared device memory, or confidentiality. Contract tests use
+synthetic snapshots and verify a refusal against the live host. QEMU 11.1.4
+parsed the generated device syntax with a nonexistent host address. No physical
+device was tested.
+
 Acceptance evidence for the assignment and ledger slice includes inventory validation, atomic
 assignment, exclusivity, readiness, release, and ownership retention after a
 health change. `tests/device_preemption_contract.rs` covers grace limits, the
@@ -725,8 +804,8 @@ The implemented foundation includes phases 1 and 2, admission plus local
 monotonic lease tracking and batch reconciliation from phase 4, the initial
 capability-validation contract from phase 3, and device ownership and preemption
 bookkeeping, manager start and recovery checks against the device ledger,
-caller-driven enforcement of due host demands, plus QEMU vhost-user launch and unplug from phase 8. It has no background polling,
+caller-driven enforcement of due host demands, plus QEMU vhost-user launch and unplug, and VFIO backend launch-argument integration, from phase 8. It has no background polling,
 durable lease provider, boot integration, KVM capability ioctl verification,
-capability attestation, gateway enforcement, physical device passthrough, GPU sharing,
+capability attestation, gateway enforcement, verified physical VFIO handoff, GPU sharing,
 or confidential-memory launch implementation. Those boundaries remain explicit
 until their contracts and hardware evidence are implemented.
