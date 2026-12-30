@@ -531,9 +531,11 @@ then unchanged.
 - Paths must be absolute, printable UTF-8 without `..`, and commas are escaped. Fole
   does not open them, resolve links, check that they are event devices, require them
   to be under `/dev/input`, or detect one device listed twice or used by two VMs.
-- QEMU grabs each device at launch, so the host stops receiving its events. Pressing
-  the grab hotkey, both Ctrl keys by default, toggles the grab. `grab_all` makes that
-  hotkey also toggle the VM's inputs that do not set `grab_all`, such as the mouse.
+- When QEMU successfully opens and grabs a device, the host stops receiving its
+  events. Pressing the grab hotkey, both Ctrl keys by default, toggles the grab.
+  `grab_all` makes that hotkey also toggle the VM's inputs that do not set `grab_all`,
+  such as the mouse. The argument builder does not verify that QEMU opened or grabbed
+  a device.
 - Fole adds no guest input device. The guest needs one, such as the PS/2 devices of
   `q35`.
 - The consumer grants QEMU access to the devices.

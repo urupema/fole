@@ -175,10 +175,10 @@ pub struct QemuFirmwareConfig {
 
 /// A Linux evdev device, such as a keyboard or mouse, that QEMU reads for the guest.
 ///
-/// QEMU opens the device itself and takes exclusive use of it, so the host stops
-/// receiving its events until the grab is released. The consumer selects the device
-/// and gives QEMU access to it. Fole does not open or inspect it, and adds no guest
-/// input device: the guest needs one, such as the PS/2 devices of `q35`.
+/// QEMU opens the device itself. When it successfully grabs the device, the host
+/// stops receiving its events until the grab is released. The consumer selects the
+/// device and gives QEMU access to it. Fole does not open or inspect it, and adds no
+/// guest input device: the guest needs one, such as the PS/2 devices of `q35`.
 /// [`QemuBackend::set_inputs`] selects the inputs that a backend launches with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QemuEvdevInputConfig {

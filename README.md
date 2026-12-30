@@ -145,10 +145,11 @@ Like firmware, the setting applies to every later start by that backend and is n
 saved in the state file. To build arguments without a backend, use
 `QemuBindings::inputs`. Each input needs a unique ID, the absolute path of a Linux event
 device, and `grab_all`, which lets that device's grab hotkey also toggle the VM's
-other inputs. QEMU opens the devices and takes exclusive use of them at launch, so
-the host stops receiving their events until the grab is released. The consumer
-selects the devices and grants access. Fole does not detect one device selected for
-two VMs. Forwarding has not been tested with a physical input device.
+other inputs. When QEMU successfully opens and grabs a device, the host stops
+receiving its events until the grab is released. The argument builder does not
+verify that this succeeded. The consumer selects the devices and grants access.
+Fole does not detect one device selected for two VMs. Forwarding has not been
+tested with a physical input device.
 
 Network attachments similarly record consumer-owned network IDs and stable
 guest interface IDs. The same network may be attached to more than one guest
