@@ -11,11 +11,12 @@ use super::plan_vfio_groups;
 use super::{
     build_arguments_for_bindings_with_firmware, firmware_arguments,
     inherited_disk::{any_would_be_inherited, validate_inherited_disks},
+    input_arguments,
     qmp::{QmpConnectError, QmpError, QmpSession},
     validate_devices_for_launch, validate_network_for_launch, validate_storage_for_launch,
-    verify_inherited_disks, QemuBindings, QemuConfigError, QemuFirmwareConfig,
-    QemuInheritedDiskConfig, QemuLaunchConfig, QemuVfioGroupConfig, QemuVfioPlan,
-    QemuVhostUserDeviceConfig,
+    verify_inherited_disks, QemuBindings, QemuConfigError, QemuEvdevInputConfig,
+    QemuFirmwareConfig, QemuInheritedDiskConfig, QemuLaunchConfig, QemuVfioGroupConfig,
+    QemuVfioPlan, QemuVhostUserDeviceConfig,
 };
 #[cfg(target_os = "linux")]
 use crate::capabilities::LinuxHostProbe;
@@ -152,6 +153,7 @@ pub struct QemuBackend {
     vfio_test_snapshot: Option<LinuxHostSnapshot>,
     inherited_disks: std::collections::BTreeMap<u64, Vec<QemuInheritedDiskConfig>>,
     firmware: std::collections::BTreeMap<u64, QemuFirmwareConfig>,
+    inputs: std::collections::BTreeMap<u64, Vec<QemuEvdevInputConfig>>,
     processes: std::collections::BTreeMap<u64, ManagedProcess>,
     /// VMs whose latest process was reaped by this backend.
     reaped: std::collections::BTreeSet<u64>,
@@ -170,6 +172,7 @@ impl QemuBackend {
             vfio_test_snapshot: None,
             inherited_disks: std::collections::BTreeMap::new(),
             firmware: std::collections::BTreeMap::new(),
+            inputs: std::collections::BTreeMap::new(),
             processes: std::collections::BTreeMap::new(),
             reaped: std::collections::BTreeSet::new(),
             shutdown_timeout: std::time::Duration::from_secs(30),
@@ -336,6 +339,37 @@ impl QemuBackend {
         } else {
             self.firmware.remove(&vm_id);
         }
+        Ok(())
+    }
+
+    /// Sets the evdev inputs of a configured VM, replacing any earlier list.
+    ///
+    /// An empty list clears the selection. The setting applies to every later start
+    /// by this backend. It is not saved to disk, so set it again on a new backend.
+    /// A reattached QEMU process keeps the inputs it was launched with. A VM whose
+    /// process this backend already tracks is refused.
+    ///
+    /// IDs and paths are checked as text only, and a refused list leaves the earlier
+    /// one in place. An ID that repeats another device of the VM is refused at start.
+    /// The devices are not opened, and a successful start does not show that QEMU
+    /// grabbed them. Fole does not detect one device listed twice or selected for
+    /// two VMs.
+    ///
+    /// See [`QemuEvdevInputConfig`] for the effect on the host.
+    pub fn set_inputs(
+        &mut self,
+        vm_id: u64,
+        inputs: Vec<QemuEvdevInputConfig>,
+    ) -> Result<(), QemuBackendError> {
+        if !self.configurations.contains_key(&vm_id) {
+            return Err(QemuBackendError::UnknownVm { vm_id });
+        }
+        if self.processes.contains_key(&vm_id) {
+            return Err(QemuBackendError::AlreadyRunning { vm_id });
+        }
+        // Building the arguments is what validates the inputs.
+        input_arguments(&inputs, &mut Default::default()).map_err(QemuBackendError::Config)?;
+        self.inputs.insert(vm_id, inputs);
         Ok(())
     }
 
@@ -789,6 +823,7 @@ impl crate::manager::VmBackend for QemuBackend {
                 devices,
                 inherited_disks: self.inherited_disks_for(vm_id),
                 vfio: vfio_plan.as_ref(),
+                inputs: self.inputs.get(&vm_id).map_or(&[], Vec::as_slice),
             },
             self.firmware.get(&vm_id),
         )

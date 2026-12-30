@@ -519,6 +519,48 @@ use `None`, so their arguments are unchanged.
 `tests/qemu_display_contract.rs` compares complete command lines for every display,
 with and without firmware, and for every earlier builder. It does not open a display.
 
+#### Evdev inputs
+
+`QemuBindings::inputs` lists Linux event devices, such as a keyboard and a mouse, as
+`QemuEvdevInputConfig` values. The builder emits one QEMU `input-linux` object for
+each, in order and before `-qmp`. The field is empty by default, and the arguments are
+then unchanged.
+
+- IDs start with a letter, as QEMU requires, and are unique across the VM's disks,
+  network interfaces, vhost-user devices, VFIO functions, and inputs.
+- Paths must be absolute, printable UTF-8 without `..`, and commas are escaped. Fole
+  does not open them, resolve links, check that they are event devices, require them
+  to be under `/dev/input`, or detect one device listed twice or used by two VMs.
+- QEMU grabs each device at launch, so the host stops receiving its events. Pressing
+  the grab hotkey, both Ctrl keys by default, toggles the grab. `grab_all` makes that
+  hotkey also toggle the VM's inputs that do not set `grab_all`, such as the mouse.
+- Fole adds no guest input device. The guest needs one, such as the PS/2 devices of
+  `q35`.
+- The consumer grants QEMU access to the devices.
+
+`QemuBackend::set_inputs` keeps a list of inputs for each VM, and every start passes it
+to the builder together with the VM's other bindings.
+
+- The setting survives stops and restarts of the VM within one backend. It is not part
+  of the state file, so a consumer sets it again on a new backend. Recovery does not
+  launch QEMU: a reattached process keeps the inputs it was launched with, and the
+  setting applies from the next start.
+- An empty list clears the selection.
+- An unconfigured VM returns `UnknownVm`, and a VM whose process the backend tracks
+  returns `AlreadyRunning`, as for `set_firmware`. Invalid IDs and paths, and IDs
+  repeated within the list, are refused when set and leave the earlier list in place.
+- An ID that repeats another device of the VM is refused at start, before QEMU is
+  launched, because the other devices can still change after the inputs are set.
+- A successful start does not show that QEMU grabbed the devices. QEMU's standard error
+  is discarded, so its messages about a device are not reported.
+
+`tests/qemu_evdev_input_contract.rs` covers the arguments and refused backend settings.
+`tests/qemu_backend_contract.rs` covers refusal while running.
+`tests/qemu_inherited_disk_contract.rs` compares the arguments an executable receives
+with inputs, firmware, and inherited disks combined, and after manager recovery. QEMU 11.1.4 parsed the
+object syntax and escaped comma with a nonexistent path. No physical input device,
+grab, hotkey, or guest event was tested.
+
 ### Phase 7 — network and gateway policy — in progress
 
 The manager now stores consumer-owned network IDs and guest interface IDs,

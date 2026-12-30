@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use fole::network::NetworkAttachment;
 use fole::qemu::{
     build_arguments_for_bindings, DiskFormat, QemuAccelerator, QemuBackend, QemuBackendError,
-    QemuBindings, QemuConfigError, QemuDiskConfig, QemuInheritedDiskConfig, QemuInheritedDiskKind,
-    QemuLaunchConfig, QemuNetworkBackend, QemuNetworkConfig,
+    QemuBindings, QemuConfigError, QemuDiskConfig, QemuEvdevInputConfig, QemuInheritedDiskConfig,
+    QemuInheritedDiskKind, QemuLaunchConfig, QemuNetworkBackend, QemuNetworkConfig,
 };
 use fole::storage::{StorageAccess, StorageAttachment, StorageAttachmentError, StorageRole};
 use fole::VmConfig;
@@ -886,6 +886,161 @@ mod linux {
         assert_launched_with(&mut backend, Some(&firmware));
         backend.set_firmware(1, None).unwrap();
         assert_launched_with(&mut backend, None);
+    }
+
+    /// Launches a script that records its arguments, one per line, and exits.
+    fn argument_recording_launch(directory: &Path, recorded: &Path) -> QemuLaunchConfig {
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            recorded.display()
+        );
+        QemuLaunchConfig {
+            executable: write_executable(&directory.join("qemu"), &script),
+            ..launch()
+        }
+    }
+
+    fn keyboard_and_mouse() -> Vec<QemuEvdevInputConfig> {
+        vec![
+            QemuEvdevInputConfig {
+                id: "kbd0".into(),
+                path: "/dev/input/by-id/a,b-event-kbd".into(),
+                grab_all: true,
+            },
+            QemuEvdevInputConfig {
+                id: "mouse0".into(),
+                path: "/dev/input/event7".into(),
+                grab_all: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_start_combines_the_selected_inputs_with_firmware_and_inherited_disks() {
+        use fole::qemu::{build_arguments_for_bindings_with_firmware, QemuFirmwareConfig};
+
+        let test = "every_start_combines_the_selected_inputs_with_firmware_and_inherited_disks";
+        let Some(directory) = with_only_disk_descriptors(test) else {
+            return;
+        };
+        let recorded = directory.join("arguments");
+        let launch = argument_recording_launch(&directory, &recorded);
+        let disks = regular_boot_and_data();
+        let storage = attachments(&disks);
+        let firmware = QemuFirmwareConfig {
+            code: "/fw/CODE.fd".into(),
+            vars: "/vm/VARS.fd".into(),
+        };
+        let inputs = keyboard_and_mouse();
+        let runtime = directory.join("runtime");
+        let mut backend = QemuBackend::new(runtime.clone());
+        backend.configure_vm(1, launch.clone()).unwrap();
+        backend.configure_vm(2, launch.clone()).unwrap();
+        backend.set_inherited_disks(1, disks.clone()).unwrap();
+        backend.set_firmware(1, Some(firmware.clone())).unwrap();
+        // Another VM's selection must not reach VM 1.
+        let mut other = inputs[..1].to_vec();
+        other[0].id = "other".into();
+        backend.set_inputs(2, other).unwrap();
+
+        let assert_launched_with = |backend: &mut QemuBackend, inputs: &[QemuEvdevInputConfig]| {
+            let error = start(backend, 1, &disks).unwrap_err();
+            assert!(error.contains("exited before QMP"), "{error}");
+            let expected = build_arguments_for_bindings_with_firmware(
+                &launch,
+                RESOURCES,
+                runtime.join("vm-1/qmp.sock").to_str().unwrap(),
+                &QemuBindings {
+                    storage: &storage,
+                    inherited_disks: &disks,
+                    inputs,
+                    ..QemuBindings::default()
+                },
+                Some(&firmware),
+            )
+            .unwrap();
+            let text = std::fs::read_to_string(&recorded).unwrap();
+            assert_eq!(text.lines().collect::<Vec<_>>(), expected);
+            std::fs::remove_file(&recorded).unwrap();
+        };
+        assert_launched_with(&mut backend, &[]);
+        backend.set_inputs(1, inputs.clone()).unwrap();
+        assert_launched_with(&mut backend, &inputs);
+        // A refused list leaves the earlier selection in place for later starts.
+        let duplicated = vec![inputs[0].clone(), inputs[0].clone()];
+        backend.set_inputs(1, duplicated).unwrap_err();
+        assert_launched_with(&mut backend, &inputs);
+        // A new list replaces the earlier one, and an empty list clears it.
+        backend.set_inputs(1, inputs[1..].to_vec()).unwrap();
+        assert_launched_with(&mut backend, &inputs[1..]);
+        backend.set_inputs(1, vec![]).unwrap();
+        assert_launched_with(&mut backend, &[]);
+    }
+
+    #[test]
+    fn an_input_that_repeats_a_disk_id_is_refused_before_launching() {
+        let test = "an_input_that_repeats_a_disk_id_is_refused_before_launching";
+        let Some(directory) = with_only_disk_descriptors(test) else {
+            return;
+        };
+        let mut backend = recording_backend(&directory);
+        let disks = regular_boot_and_data();
+        backend.set_inherited_disks(1, disks.clone()).unwrap();
+        let mut inputs = keyboard_and_mouse();
+        inputs[0].id = "root".into();
+        // The disks can still change, so only the start can compare the IDs.
+        backend.set_inputs(1, inputs).unwrap();
+        let error = start(&mut backend, 1, &disks).unwrap_err();
+        assert!(error.contains("DuplicateDeviceId(\"root\")"), "{error}");
+        assert!(!directory.join("launched").exists());
+    }
+
+    #[test]
+    fn a_start_after_manager_recovery_uses_only_inputs_set_on_the_new_backend() {
+        use fole::file_store::FileManagerStore;
+
+        let test = "a_start_after_manager_recovery_uses_only_inputs_set_on_the_new_backend";
+        let Some(directory) = with_no_descriptors(test) else {
+            return;
+        };
+        let recorded = directory.join("arguments");
+        let launch = argument_recording_launch(&directory, &recorded);
+        let recover = |inputs: Vec<QemuEvdevInputConfig>| {
+            let mut backend = QemuBackend::new(directory.join("runtime"));
+            backend.configure_vm(1, launch.clone()).unwrap();
+            backend.set_inputs(1, inputs).unwrap();
+            let store = FileManagerStore::new(directory.join("manager.state"));
+            HypervisorManager::with_store(backend, ResourceLedger::new(RESOURCES), Box::new(store))
+                .unwrap()
+        };
+        let launched_objects = |manager: &mut HypervisorManager<QemuBackend>| {
+            manager.start(1).unwrap_err();
+            let text = std::fs::read_to_string(&recorded).unwrap();
+            std::fs::remove_file(&recorded).unwrap();
+            let arguments: Vec<String> = text.lines().map(str::to_owned).collect();
+            values(&arguments, "-object")
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let selected = [
+            "input-linux,id=kbd0,evdev=/dev/input/by-id/a,,b-event-kbd,grab_all=on",
+            "input-linux,id=mouse0,evdev=/dev/input/event7,grab_all=off",
+        ];
+
+        let mut manager = recover(keyboard_and_mouse());
+        manager.register(1, RESOURCES).unwrap();
+        drop(manager);
+        let state = directory.join("manager.state");
+        let stopped = std::fs::read(&state).unwrap();
+        assert_eq!(
+            launched_objects(&mut recover(keyboard_and_mouse())),
+            selected
+        );
+        // The script exits, which leaves the VM failed. Recover the stopped VM again.
+        std::fs::write(&state, stopped).unwrap();
+        // Inputs are not in the state file, so a new backend starts without them.
+        assert!(launched_objects(&mut recover(vec![])).is_empty());
     }
 
     #[test]

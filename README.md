@@ -139,6 +139,17 @@ other builders and `QemuBackend` always use `-display none`. This selects the ho
 display only: Fole adds no guest video device for it, and the QEMU binary must
 support the chosen display.
 
+To forward host keyboards and mice, pass a list of `QemuEvdevInputConfig` values to
+`QemuBackend::set_inputs` while the VM is stopped. An empty list clears the selection.
+Like firmware, the setting applies to every later start by that backend and is not
+saved in the state file. To build arguments without a backend, use
+`QemuBindings::inputs`. Each input needs a unique ID, the absolute path of a Linux event
+device, and `grab_all`, which lets that device's grab hotkey also toggle the VM's
+other inputs. QEMU opens the devices and takes exclusive use of them at launch, so
+the host stops receiving their events until the grab is released. The consumer
+selects the devices and grants access. Fole does not detect one device selected for
+two VMs. Forwarding has not been tested with a physical input device.
+
 Network attachments similarly record consumer-owned network IDs and stable
 guest interface IDs. The same network may be attached to more than one guest
 interface. The QEMU adapter verifies that the configured interface and network

@@ -1018,3 +1018,61 @@ launch. Groups with any bridge are refused. The backend refreshes inventory befo
 launch, but the state can still change before QEMU opens the device. QEMU 11.1.4
 parsed the device syntax with a nonexistent host address. Nothing here shows GPU
 isolation, safe host/device switching, or confidentiality.
+
+## Current slice — evdev inputs in the QEMU argument builder
+
+Contract: `QemuBindings::inputs` lists `QemuEvdevInputConfig { id, path, grab_all }`
+values. Every builder that takes `QemuBindings` emits one `input-linux` object for each,
+in order and before `-qmp`. Function signatures are unchanged, and empty inputs keep the
+exact earlier arguments. Malformed and repeated IDs return `InvalidDeviceId` and
+`DuplicateDeviceId`. Paths that are not absolute, printable UTF-8 or that contain `..`
+return the new `InvalidEvdevPath`.
+
+Files: `src/qemu/mod.rs`, `src/qemu/backend.rs` (empty field only),
+`tests/qemu_evdev_input_contract.rs`, `README.md`, `docs/architecture.md`, `.aicp`, and
+this record.
+
+RED: `cargo test --locked --offline --test qemu_evdev_input_contract` ran before any
+source change and did not compile, because the type, field, and error did not exist.
+With the API present but inputs ignored, seven of eight tests failed on assertions. The
+eighth guards the unchanged arguments for empty inputs and passed.
+
+GREEN: all eight pass. The full suite passed 360 tests, both without the QEMU variables
+and with `FOLE_QEMU_BINARY` set. The firmware image and fork variables were not set, so
+those real QEMU tests were skipped. The fmt, clippy, doc, and diff checks passed. Run by
+hand with a nonexistent path, QEMU 11.1.4 parsed the object and its escaped comma, and
+refused an ID that starts with a digit.
+
+Limits: no physical input device was opened. Grabbing, the hotkey, `grab_all`, device
+permissions, unplugging, and events reaching a guest are untested. One device listed
+twice or used by two VMs is not detected. `QemuBackend` passes no inputs. The new field
+breaks consumers that build `QemuBindings` without `..Default::default()`, and the new
+error variant breaks those that match `QemuConfigError` exhaustively.
+
+## Current slice — evdev inputs in `QemuBackend`
+
+Contract: `QemuBackend::set_inputs(vm_id, Vec<QemuEvdevInputConfig>)` stores the inputs
+of one VM, and every later start passes them through `QemuBindings::inputs`. An empty
+list clears the selection. An unconfigured VM returns `UnknownVm`, a tracked process
+returns `AlreadyRunning`, and invalid or repeated inputs return `Config` and keep the
+earlier list. An ID that repeats another device of the VM is refused at start. The
+builder and the setter share one validator. The setting is held in memory only.
+
+Files: `src/qemu/backend.rs`, `src/qemu/mod.rs`, `tests/qemu_evdev_input_contract.rs`,
+`tests/qemu_backend_contract.rs`, `tests/qemu_inherited_disk_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: the three test files did not compile, because `set_inputs` did not exist. Against a
+no-op stub, all six new tests failed on assertions. The recovery test then needed a
+correction, because it restarted a VM that a failed launch had left `Failed`. With the
+setter in place but the start passing no inputs, the corrected test and the two other
+launch tests failed again.
+
+GREEN: all six pass. The full suite passed 366 tests, both without the QEMU variables and
+with `FOLE_QEMU_BINARY`, `FOLE_QEMU_FIRMWARE_CODE`, and `FOLE_QEMU_FIRMWARE_VARS` set for
+QEMU 11.1.4. The fork variable was not set. The fmt, clippy, doc, and diff checks passed.
+
+Limits: launches with inputs were checked with a script that records its arguments, not
+with a real QEMU. No physical input device was opened. Device permissions, grabbing, the
+hotkey, `grab_all`, unplugging, and events reaching a guest are untested. A new backend
+needs the setting again. One device listed twice or selected for two VMs is not detected.

@@ -3,7 +3,7 @@
 use std::{
     ffi::OsString,
     os::fd::RawFd,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use crate::{
@@ -107,6 +107,8 @@ pub struct QemuBindings<'a> {
     pub inherited_disks: &'a [QemuInheritedDiskConfig],
     /// Planned physical PCI functions. Each group is matched to `devices`.
     pub vfio: Option<&'a QemuVfioPlan>,
+    /// Host evdev inputs forwarded to the guest. They have no persisted identity.
+    pub inputs: &'a [QemuEvdevInputConfig],
 }
 
 /// Host-side network transport used by one QEMU network device.
@@ -169,6 +171,24 @@ pub struct QemuFirmwareConfig {
     pub code: PathBuf,
     /// Absolute path of this VM's UEFI variable store. The guest can write to it.
     pub vars: PathBuf,
+}
+
+/// A Linux evdev device, such as a keyboard or mouse, that QEMU reads for the guest.
+///
+/// QEMU opens the device itself and takes exclusive use of it, so the host stops
+/// receiving its events until the grab is released. The consumer selects the device
+/// and gives QEMU access to it. Fole does not open or inspect it, and adds no guest
+/// input device: the guest needs one, such as the PS/2 devices of `q35`.
+/// [`QemuBackend::set_inputs`] selects the inputs that a backend launches with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuEvdevInputConfig {
+    /// QEMU object identifier, unique across all devices. It must start with a letter.
+    pub id: String,
+    /// Absolute path of the event device, such as `/dev/input/by-id/*-event-kbd`.
+    pub path: PathBuf,
+    /// Whether QEMU's grab hotkey on this device also toggles the VM's inputs that
+    /// do not set this. Usually set on the keyboard only.
+    pub grab_all: bool,
 }
 
 /// Host display that QEMU opens for a guest, passed as its `-display` value.
@@ -280,6 +300,8 @@ pub enum QemuConfigError {
     InvalidFirmwarePath(PathBuf),
     /// Firmware code and variables use the same path.
     SharedFirmwarePath(PathBuf),
+    /// Evdev path is not absolute UTF-8, contains control/bidi characters or `..`, or has no filename component.
+    InvalidEvdevPath(PathBuf),
 }
 
 /// An inherited disk map was refused. Entries are counted from zero.
@@ -335,6 +357,7 @@ pub fn build_arguments(
         &[],
         None,
         QemuDisplay::None,
+        &[],
     )
 }
 
@@ -356,6 +379,7 @@ pub fn build_arguments_for_storage(
         &[],
         None,
         QemuDisplay::None,
+        &[],
     )
 }
 
@@ -391,6 +415,7 @@ pub fn build_arguments_for_devices(
             devices,
             inherited_disks: &[],
             vfio: None,
+            inputs: &[],
         },
     )
 }
@@ -465,6 +490,7 @@ pub fn build_arguments_for_bindings_with_firmware_and_display(
         bindings.inherited_disks,
         firmware,
         display,
+        bindings.inputs,
     )
 }
 
@@ -480,6 +506,7 @@ fn build_arguments_inner(
     inherited_disks: &[QemuInheritedDiskConfig],
     firmware: Option<&QemuFirmwareConfig>,
     display: QemuDisplay,
+    inputs: &[QemuEvdevInputConfig],
 ) -> Result<Vec<OsString>, QemuConfigError> {
     validate_vm(&resources).map_err(QemuConfigError::InvalidResources)?;
     if let Some(storage) = storage {
@@ -557,6 +584,12 @@ fn build_arguments_inner(
             }
         }
     }
+
+    if !vhost_user_devices.is_empty() {
+        // Inputs are QEMU objects, like the shared memory added below.
+        ids.insert(SHARED_MEMORY_ID.into());
+    }
+    let input_arguments = input_arguments(inputs, &mut ids)?;
 
     // A vhost-user backend maps guest memory, so that memory must be shareable.
     let machine = if vhost_user_devices.is_empty() {
@@ -730,6 +763,7 @@ fn build_arguments_inner(
             ]);
         }
     }
+    arguments.extend(input_arguments);
     arguments.extend([
         "-qmp".into(),
         format!("unix:{qmp_path},server=on,wait=off").into(),
@@ -757,19 +791,53 @@ fn firmware_arguments(firmware: &QemuFirmwareConfig) -> Result<[OsString; 4], Qe
     ])
 }
 
+/// Adds each input ID to `ids`, the identifiers that the VM already uses.
+fn input_arguments(
+    inputs: &[QemuEvdevInputConfig],
+    ids: &mut std::collections::BTreeSet<String>,
+) -> Result<Vec<OsString>, QemuConfigError> {
+    let mut arguments = Vec::new();
+    for QemuEvdevInputConfig { id, path, grab_all } in inputs {
+        validate_device_id(id)?;
+        if !id.starts_with(|first: char| first.is_ascii_alphabetic()) {
+            return Err(QemuConfigError::InvalidDeviceId(id.clone()));
+        }
+        if !ids.insert(id.clone()) {
+            return Err(QemuConfigError::DuplicateDeviceId(id.clone()));
+        }
+        let path = evdev_path(path)?.replace(',', ",,");
+        let grab_all = if *grab_all { "on" } else { "off" };
+        arguments.extend([
+            "-object".into(),
+            format!("input-linux,id={id},evdev={path},grab_all={grab_all}").into(),
+        ]);
+    }
+    Ok(arguments)
+}
+
 /// Requires an absolute path, since QEMU reads others such as `nbd:host` as protocols.
 fn firmware_path(path: &Path) -> Result<&str, QemuConfigError> {
-    path.to_str()
-        .filter(|text| {
-            text.starts_with('/')
-                && path.file_name().is_some()
-                && !text.chars().any(is_unsafe_firmware_path_char)
-        })
+    printable_absolute_path(path)
         .ok_or_else(|| QemuConfigError::InvalidFirmwarePath(path.to_owned()))
 }
 
+/// Also refuses `..`, which can lead out of the directory that the path appears to name.
+fn evdev_path(path: &Path) -> Result<&str, QemuConfigError> {
+    printable_absolute_path(path)
+        .filter(|_| !path.components().any(|part| part == Component::ParentDir))
+        .ok_or_else(|| QemuConfigError::InvalidEvdevPath(path.to_owned()))
+}
+
+fn printable_absolute_path(path: &Path) -> Option<&str> {
+    path.to_str().filter(|text| {
+        text.starts_with('/')
+            && path.file_name().is_some()
+            && !text.chars().any(is_unsafe_path_char)
+    })
+}
+
 /// Reject terminal controls and Unicode direction controls that can disguise a path.
-fn is_unsafe_firmware_path_char(character: char) -> bool {
+fn is_unsafe_path_char(character: char) -> bool {
     character.is_control()
         || matches!(
             character,

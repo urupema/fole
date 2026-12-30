@@ -7,7 +7,8 @@ use fole::device::DeviceAssignment;
 use fole::network::NetworkAttachment;
 use fole::qemu::{
     build_arguments, build_arguments_for_attachments, DiskFormat, QemuAccelerator, QemuDiskConfig,
-    QemuFirmwareConfig, QemuLaunchConfig, QemuNetworkBackend, QemuNetworkConfig,
+    QemuEvdevInputConfig, QemuFirmwareConfig, QemuLaunchConfig, QemuNetworkBackend,
+    QemuNetworkConfig,
 };
 use fole::storage::{StorageAccess, StorageAttachment, StorageRole};
 use fole::VmConfig;
@@ -1504,6 +1505,39 @@ fn firmware_of_a_running_vm_cannot_change() {
         assert_eq!(
             backend.set_firmware(90, setting),
             Err(fole::qemu::QemuBackendError::AlreadyRunning { vm_id: 90 })
+        );
+    }
+    std::fs::remove_dir_all(runtime).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn inputs_of_a_running_vm_cannot_change() {
+    let (runtime, _) = scripted_qmp_peer("qmp-inputs", 91, |_, _| PeerAction::Reply);
+    let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+    backend
+        .configure_vm(
+            91,
+            QemuLaunchConfig {
+                executable: PathBuf::from("qemu-system-x86_64"),
+                machine: "q35".into(),
+                cpu: "max".into(),
+                accelerator: QemuAccelerator::Tcg,
+                disks: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(backend.is_running(91), Ok(true));
+    let keyboard = QemuEvdevInputConfig {
+        id: "kbd0".into(),
+        path: "/dev/input/event3".into(),
+        grab_all: true,
+    };
+    for inputs in [vec![keyboard], vec![]] {
+        assert_eq!(
+            backend.set_inputs(91, inputs),
+            Err(fole::qemu::QemuBackendError::AlreadyRunning { vm_id: 91 })
         );
     }
     std::fs::remove_dir_all(runtime).unwrap();
