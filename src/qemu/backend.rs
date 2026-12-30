@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+};
 
 use super::{
     build_arguments_for_bindings_with_firmware, firmware_arguments,
@@ -14,6 +18,43 @@ use crate::network::NetworkAttachment;
 use crate::{
     capabilities::IsolationProfile, device::DeviceAssignment, storage::StorageAttachment, VmConfig,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum StorageIdentity {
+    BlockDevice(u64),
+    RegularFile { filesystem: u64, inode: u64 },
+    UnresolvedPath(PathBuf),
+}
+
+fn metadata_storage_identity(metadata: std::fs::Metadata) -> Option<StorageIdentity> {
+    let file_type = metadata.file_type();
+    if file_type.is_block_device() {
+        Some(StorageIdentity::BlockDevice(metadata.rdev()))
+    } else if file_type.is_file() {
+        Some(StorageIdentity::RegularFile {
+            filesystem: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    } else {
+        None
+    }
+}
+
+fn path_storage_identity(path: &std::path::Path) -> StorageIdentity {
+    std::fs::metadata(path).map_or_else(
+        |_| StorageIdentity::UnresolvedPath(path.to_owned()),
+        |metadata| {
+            metadata_storage_identity(metadata)
+                .unwrap_or_else(|| StorageIdentity::UnresolvedPath(path.to_owned()))
+        },
+    )
+}
+
+fn inherited_storage_identity(fd: std::os::fd::RawFd) -> Option<StorageIdentity> {
+    std::fs::metadata(format!("/proc/self/fd/{fd}"))
+        .ok()
+        .and_then(metadata_storage_identity)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QemuBackendError {
@@ -509,6 +550,60 @@ impl crate::manager::VmBackend for QemuBackend {
             .ok_or_else(|| QemuBackendError::UnknownVm { vm_id }.to_string())?;
         validate_storage_for_launch(launch, self.inherited_disks_for(vm_id), storage)
             .map_err(|error| error.to_string())
+    }
+
+    fn validate_storage_configuration(
+        &self,
+        assignments: &[(u64, Vec<StorageAttachment>)],
+    ) -> Result<(), String> {
+        for (vm_id, storage) in assignments {
+            if !storage.is_empty() {
+                self.validate_storage(*vm_id, storage)?;
+            }
+        }
+
+        let mut owners = BTreeMap::new();
+        for (vm_id, storage) in assignments
+            .iter()
+            .filter(|(_, storage)| !storage.is_empty())
+        {
+            let launch = self
+                .configurations
+                .get(vm_id)
+                .ok_or_else(|| QemuBackendError::UnknownVm { vm_id: *vm_id }.to_string())?;
+            for attachment in storage {
+                if let Some(disk) = launch
+                    .disks
+                    .iter()
+                    .find(|disk| disk.id == attachment.device_id)
+                {
+                    let identity = path_storage_identity(&disk.image);
+                    if let Some(previous_vm) = owners.insert(identity, *vm_id) {
+                        if previous_vm != *vm_id {
+                            return Err(format!(
+                                "storage configured for VM {vm_id} aliases storage assigned to VM {previous_vm}"
+                            ));
+                        }
+                    }
+                }
+                if let Some(disk) = self
+                    .inherited_disks_for(*vm_id)
+                    .iter()
+                    .find(|disk| disk.device_id == attachment.device_id)
+                {
+                    if let Some(identity) = inherited_storage_identity(disk.fd) {
+                        if let Some(previous_vm) = owners.insert(identity, *vm_id) {
+                            if previous_vm != *vm_id {
+                                return Err(format!(
+                                    "storage configured for VM {vm_id} aliases storage assigned to VM {previous_vm}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_network(&self, vm_id: u64, networks: &[NetworkAttachment]) -> Result<(), String> {

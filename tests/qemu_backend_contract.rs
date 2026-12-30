@@ -1021,6 +1021,239 @@ fn storage_boot_role_maps_to_qemu_bootindex_and_access_must_match() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn rejects_hard_linked_writable_images_attached_to_two_vms_under_distinct_ids() {
+    use fole::manager::HypervisorManager;
+    use fole::qemu::QemuBackend;
+    use fole::reservation::ResourceLedger;
+
+    let resources = VmConfig {
+        vcpus: 1,
+        memory_mib: 128,
+    };
+    let root = std::env::temp_dir().join(format!(
+        "fole-storage-alias-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let first_image = root.join("first.raw");
+    let alias_image = root.join("alias.raw");
+    std::fs::write(&first_image, b"shared backing").unwrap();
+    std::fs::hard_link(&first_image, &alias_image).unwrap();
+
+    let mut backend = QemuBackend::new(root.join("runtime"));
+    for (vm_id, image) in [(7, first_image), (8, alias_image)] {
+        backend
+            .configure_vm(
+                vm_id,
+                QemuLaunchConfig {
+                    executable: PathBuf::from("qemu-system-x86_64"),
+                    machine: "q35".into(),
+                    cpu: "max".into(),
+                    accelerator: QemuAccelerator::Tcg,
+                    disks: vec![QemuDiskConfig {
+                        id: "disk0".into(),
+                        image,
+                        format: DiskFormat::Raw,
+                        read_only: false,
+                    }],
+                    networks: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let mut manager = HypervisorManager::new(
+        backend,
+        ResourceLedger::new(VmConfig {
+            vcpus: 2,
+            memory_mib: 256,
+        }),
+    );
+
+    for (vm_id, volume_id) in [(7, 70), (8, 80)] {
+        manager.register(vm_id, resources).unwrap();
+        let attachment = storage_attachment(
+            volume_id,
+            "disk0",
+            StorageRole::Boot,
+            StorageAccess::ReadWrite,
+        );
+        let result = manager.attach_storage(vm_id, attachment);
+        if vm_id == 7 {
+            assert_eq!(result, Ok(()));
+        } else {
+            // This must be rejected before the second VM's metadata is persisted.
+            assert!(result.is_err(), "aliased writable storage was accepted");
+            assert!(manager.storage_attachments(vm_id).unwrap().is_empty());
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_path_and_inherited_descriptor_aliases_across_vms() {
+    use std::{fs::OpenOptions, os::fd::AsRawFd};
+
+    use fole::manager::HypervisorManager;
+    use fole::qemu::{QemuBackend, QemuInheritedDiskConfig, QemuInheritedDiskKind};
+    use fole::reservation::ResourceLedger;
+
+    let root = std::env::temp_dir().join(format!(
+        "fole-storage-fd-alias-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let image = root.join("shared.raw");
+    std::fs::write(&image, b"shared backing").unwrap();
+    let inherited_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&image)
+        .unwrap();
+
+    let resources = VmConfig {
+        vcpus: 1,
+        memory_mib: 128,
+    };
+    let mut backend = QemuBackend::new(root.join("runtime"));
+    for vm_id in [7, 8] {
+        backend
+            .configure_vm(
+                vm_id,
+                QemuLaunchConfig {
+                    executable: PathBuf::from("qemu-system-x86_64"),
+                    machine: "q35".into(),
+                    cpu: "max".into(),
+                    accelerator: QemuAccelerator::Tcg,
+                    disks: if vm_id == 7 {
+                        vec![QemuDiskConfig {
+                            id: "disk0".into(),
+                            image: image.clone(),
+                            format: DiskFormat::Raw,
+                            read_only: false,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    networks: vec![],
+                },
+            )
+            .unwrap();
+    }
+    backend
+        .set_inherited_disks(
+            8,
+            vec![QemuInheritedDiskConfig {
+                fd: inherited_file.as_raw_fd(),
+                volume_id: 80,
+                device_id: "disk0".into(),
+                role: StorageRole::Boot,
+                access: StorageAccess::ReadWrite,
+                kind: QemuInheritedDiskKind::RegularFile,
+            }],
+        )
+        .unwrap();
+    let mut manager = HypervisorManager::new(
+        backend,
+        ResourceLedger::new(VmConfig {
+            vcpus: 2,
+            memory_mib: 256,
+        }),
+    );
+    for (vm_id, volume_id) in [(7, 70), (8, 80)] {
+        manager.register(vm_id, resources).unwrap();
+        let result = manager.attach_storage(
+            vm_id,
+            storage_attachment(
+                volume_id,
+                "disk0",
+                StorageRole::Boot,
+                StorageAccess::ReadWrite,
+            ),
+        );
+        assert_eq!(result.is_ok(), vm_id == 7);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_read_only_storage_identity_assigned_to_two_vms() {
+    use fole::manager::HypervisorManager;
+    use fole::qemu::QemuBackend;
+    use fole::reservation::ResourceLedger;
+
+    let root = std::env::temp_dir().join(format!(
+        "fole-readonly-storage-alias-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let image = root.join("shared.raw");
+    std::fs::write(&image, b"shared backing").unwrap();
+
+    let resources = VmConfig {
+        vcpus: 1,
+        memory_mib: 128,
+    };
+    let mut backend = QemuBackend::new(root.join("runtime"));
+    for vm_id in [7, 8] {
+        backend
+            .configure_vm(
+                vm_id,
+                QemuLaunchConfig {
+                    executable: PathBuf::from("qemu-system-x86_64"),
+                    machine: "q35".into(),
+                    cpu: "max".into(),
+                    accelerator: QemuAccelerator::Tcg,
+                    disks: vec![QemuDiskConfig {
+                        id: "disk0".into(),
+                        image: image.clone(),
+                        format: DiskFormat::Raw,
+                        read_only: true,
+                    }],
+                    networks: vec![],
+                },
+            )
+            .unwrap();
+    }
+    let mut manager = HypervisorManager::new(
+        backend,
+        ResourceLedger::new(VmConfig {
+            vcpus: 2,
+            memory_mib: 256,
+        }),
+    );
+    for (vm_id, volume_id) in [(7, 70), (8, 80)] {
+        manager.register(vm_id, resources).unwrap();
+        let result = manager.attach_storage(
+            vm_id,
+            storage_attachment(
+                volume_id,
+                "disk0",
+                StorageRole::Data,
+                StorageAccess::ReadOnly,
+            ),
+        );
+        assert_eq!(result.is_ok(), vm_id == 7);
+    }
+    assert!(manager.storage_attachments(8).unwrap().is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn qemu_network_binding_requires_matching_consumer_network_and_device_ids() {
     let launch = QemuLaunchConfig {

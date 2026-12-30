@@ -300,6 +300,23 @@ assignments.
 The QEMU adapter requires a matching launch disk for each attachment, checks
 access-mode parity, and maps the boot role to QEMU boot order.
 
+**Exact local storage aliases are checked across VMs.** Before changing attachment
+metadata or starting a VM, the manager asks the backend to validate the complete
+assignment set. QEMU compares existing regular-file targets by filesystem and
+inode, block devices by `dev_t`, and open inherited descriptors by the same
+identity. This detects hard links, symlinks resolving to the same file, identical
+block devices, and path-to-descriptor aliases. A second VM using the exact same
+identity is refused, including read-only attachments.
+
+This is an exact-target check. Distinct block partitions have different `dev_t`
+values and remain distinct. It does not discover a partition's parent disk,
+qcow2 backing chains, device-mapper relationships, or other overlapping ranges.
+When a path does not resolve, only an identical configured path string can be
+recognized. Closed inherited descriptors provide no observable identity and are
+not compared. Identity can also change after validation, and this does not create
+cross-process ownership or constrain privileged host software. Consumers still
+need to coordinate storage outside this manager/backend instance.
+
 #### Inherited disk descriptors
 
 A launcher can open and claim a VM's disks, then start the manager as a child

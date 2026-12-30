@@ -51,6 +51,16 @@ pub trait VmBackend {
             Err("backend does not declare storage attachment support".into())
         }
     }
+    /// Validates the complete storage assignment set for this backend.
+    ///
+    /// Backends that can identify host storage may refuse exact aliases assigned
+    /// to separate VMs. The default preserves per-VM validation behavior.
+    fn validate_storage_configuration(
+        &self,
+        _assignments: &[(u64, Vec<StorageAttachment>)],
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Validates whether this backend can bind the requested network configuration.
     fn validate_network(
         &self,
@@ -513,6 +523,23 @@ impl<B: VmBackend> HypervisorManager<B> {
             });
         }
         validate_storage_attachments(&attachments).map_err(HypervisorError::StorageAttachment)?;
+        let assignments = self
+            .vms
+            .iter()
+            .map(|(id, managed)| {
+                (
+                    *id,
+                    if *id == vm_id {
+                        attachments.clone()
+                    } else {
+                        managed.storage_attachments.clone()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        self.backend
+            .validate_storage_configuration(&assignments)
+            .map_err(HypervisorError::StorageBackend)?;
         let previous = std::mem::replace(
             &mut self
                 .vms
@@ -722,6 +749,14 @@ impl<B: VmBackend> HypervisorManager<B> {
             .map_err(HypervisorError::SecurityProfile)?;
         self.backend
             .validate_storage(vm_id, &storage)
+            .map_err(HypervisorError::StorageBackend)?;
+        let storage_assignments = self
+            .vms
+            .iter()
+            .map(|(id, managed)| (*id, managed.storage_attachments.clone()))
+            .collect::<Vec<_>>();
+        self.backend
+            .validate_storage_configuration(&storage_assignments)
             .map_err(HypervisorError::StorageBackend)?;
         self.backend
             .validate_network(vm_id, &networks)
