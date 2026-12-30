@@ -74,7 +74,8 @@ runtime directory should have a single active manager.
 The store contains lifecycle metadata, not guest disks or secrets. A consumer
 must configure backend-specific launch data before passing the backend to
 `HypervisorManager::with_store`. Storage attachments use consumer-owned volume
-IDs and guest device IDs. Configure attachments while a VM is stopped. At
+IDs and guest device IDs. Configure attachments while a VM is stopped. One
+manager refuses to assign a volume ID to two VMs, even read-only. At
 launch, adapters verify that their configured devices match the manager's
 attachment metadata. The QEMU adapter enforces the declared read-only mode and
 uses the boot role to select the guest boot device. Fole does not create or

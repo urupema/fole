@@ -39,6 +39,7 @@ impl ManagerSnapshot {
     /// Checks configurations and identity uniqueness before loading or saving.
     pub fn validate(&self) -> Result<(), StoreError> {
         let mut ids = std::collections::BTreeSet::new();
+        let mut managed_volumes = std::collections::BTreeSet::new();
         let mut managed_devices = std::collections::BTreeSet::new();
         for (index, vm) in self.vms.iter().enumerate() {
             if !ids.insert(vm.vm_id) {
@@ -57,6 +58,17 @@ impl ManagerSnapshot {
                     reason: error.to_string(),
                 }
             })?;
+            for attachment in &vm.storage_attachments {
+                if !managed_volumes.insert(attachment.volume_id) {
+                    return Err(StoreError::InvalidFormat {
+                        line: index + 2,
+                        reason: format!(
+                            "volume {} is assigned to more than one VM",
+                            attachment.volume_id
+                        ),
+                    });
+                }
+            }
             validate_network_attachments(&vm.network_attachments).map_err(|error| {
                 StoreError::InvalidFormat {
                     line: index + 2,

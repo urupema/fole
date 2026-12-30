@@ -850,3 +850,32 @@ OVMF images.
 Limits: the test matches the text of QEMU's reply, so a change in member order,
 spacing, or device paths would fail it. Only `q35` is covered. Guest boot and image
 matching are not checked, and CI skips the test because it sets no firmware variables.
+
+## Current slice — one VM per volume ID
+
+Contract: a volume ID configured for one registered VM cannot be assigned to another,
+even read-only or under a different device ID. A refused change leaves attachments and
+saved state unchanged. A VM can update its own volume, and detaching releases the ID.
+A snapshot with one volume ID in two VMs is invalid: the file store neither loads nor
+saves it, and recovery fails before any backend call.
+
+Files: `src/manager.rs`, `src/persistence.rs`, `tests/storage_manager_contract.rs`,
+`tests/persistence_contract.rs`, `README.md`, `docs/architecture.md`, `.aicp`, and this
+record.
+
+RED: `cargo test --test storage_manager_contract --test persistence_contract
+--no-fail-fast` failed four tests on their assertions: the cross-VM assignment, snapshot
+validation, file store, and recovery tests. Recovery reached the backend's
+`check_running`. The same-VM update and release test already passed and guards existing
+behavior.
+
+GREEN: both targeted suites pass. The full suite passed 302 tests, both without the
+QEMU variables and with `FOLE_QEMU_BINARY`, `FOLE_QEMU_FIRMWARE_CODE`, and
+`FOLE_QEMU_FIRMWARE_VARS` set. The fmt, clippy, doc, and `git diff --check` commands
+passed. The QEMU alias tests are unchanged and use distinct volume IDs.
+
+Limits: only consumer-supplied IDs within one manager and its snapshot are compared.
+Two IDs for the same storage are left to the QEMU exact-alias check, and other managers,
+processes, and hosts are not coordinated. Existing state with a shared ID no longer
+loads and needs manual correction. The new `HypervisorError::VolumeAlreadyConfigured`
+variant breaks consumers that match the enum exhaustively.

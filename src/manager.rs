@@ -149,6 +149,8 @@ pub enum HypervisorError {
     StorageBusy { vm_id: u64, state: VmState },
     /// The VM does not have the requested volume attached.
     UnknownStorageVolume { vm_id: u64, volume_id: u64 },
+    /// Another registered VM already has this volume configured.
+    VolumeAlreadyConfigured { volume_id: u64, owner_vm_id: u64 },
     /// Network attachment identities are invalid.
     NetworkAttachment(NetworkAttachmentError),
     /// The backend does not match the requested network configuration.
@@ -506,6 +508,8 @@ impl<B: VmBackend> HypervisorManager<B> {
 
     /// Atomically replaces all storage attachment metadata for a stopped VM.
     ///
+    /// A volume configured for another VM in this manager is rejected, even when
+    /// both attachments are read-only. Other managers and hosts are not checked.
     /// Backend launch configuration is verified at start and during recovery.
     pub fn set_storage_attachments(
         &mut self,
@@ -523,6 +527,20 @@ impl<B: VmBackend> HypervisorManager<B> {
             });
         }
         validate_storage_attachments(&attachments).map_err(HypervisorError::StorageAttachment)?;
+        for attachment in &attachments {
+            if let Some((owner_vm_id, _)) = self.vms.iter().find(|(other_vm_id, other_vm)| {
+                **other_vm_id != vm_id
+                    && other_vm
+                        .storage_attachments
+                        .iter()
+                        .any(|item| item.volume_id == attachment.volume_id)
+            }) {
+                return Err(HypervisorError::VolumeAlreadyConfigured {
+                    volume_id: attachment.volume_id,
+                    owner_vm_id: *owner_vm_id,
+                });
+            }
+        }
         let assignments = self
             .vms
             .iter()

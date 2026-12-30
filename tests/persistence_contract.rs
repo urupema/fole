@@ -143,6 +143,109 @@ fn manager_snapshot_rejects_one_device_configured_for_multiple_vms() {
     ));
 }
 
+fn snapshot_with_one_volume_in_two_vms(state: VmState) -> ManagerSnapshot {
+    ManagerSnapshot {
+        vms: [1, 2]
+            .map(|vm_id| VmSnapshot {
+                vm_id,
+                config: vm_config(1, 512),
+                profile: IsolationProfile::Standard,
+                state,
+                storage_attachments: vec![StorageAttachment {
+                    volume_id: 70,
+                    device_id: format!("data{vm_id}"),
+                    role: StorageRole::Data,
+                    access: StorageAccess::ReadOnly,
+                }],
+                network_attachments: Vec::new(),
+                device_assignments: Vec::new(),
+            })
+            .into(),
+    }
+}
+
+#[test]
+fn manager_snapshot_rejects_one_volume_configured_for_multiple_vms() {
+    assert!(matches!(
+        snapshot_with_one_volume_in_two_vms(VmState::Stopped).validate(),
+        Err(StoreError::InvalidFormat { line: 3, .. })
+    ));
+}
+
+#[test]
+fn file_store_refuses_to_load_or_save_one_volume_configured_for_multiple_vms() {
+    let directory = test_directory("shared-volume");
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("manager.state");
+    // Version 3 introduced storage attachments, so legacy state is covered too.
+    let contents = b"fole-manager-state-v3\n\
+        vm\t1\t1\t512\tstandard\tstopped\t70:data1:data:ro\n\
+        vm\t2\t1\t512\tstandard\tstopped\t70:data2:data:ro\n";
+    std::fs::write(&path, contents).unwrap();
+    let mut store = FileManagerStore::new(path.clone());
+
+    let loaded = store.load();
+    let saved = store.save(&snapshot_with_one_volume_in_two_vms(VmState::Stopped));
+    let remaining = std::fs::read(&path).unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+
+    assert!(
+        matches!(loaded, Err(StoreError::InvalidFormat { line: 3, .. })),
+        "{loaded:?}"
+    );
+    assert!(
+        matches!(saved, Err(StoreError::InvalidFormat { .. })),
+        "{saved:?}"
+    );
+    assert_eq!(remaining, contents);
+}
+
+#[test]
+fn manager_recovery_rejects_one_volume_in_two_vms_before_contacting_the_backend() {
+    struct UntouchableBackend;
+
+    impl VmBackend for UntouchableBackend {
+        fn start(
+            &mut self,
+            _vm_id: u64,
+            _config: VmConfig,
+            _profile: IsolationProfile,
+            _storage: &[StorageAttachment],
+            _networks: &[fole::network::NetworkAttachment],
+            _devices: &[fole::device::DeviceAssignment],
+        ) -> Result<(), String> {
+            panic!("recovery started a VM from inconsistent state");
+        }
+
+        fn stop(&mut self, _vm_id: u64) -> Result<(), String> {
+            panic!("recovery stopped a VM from inconsistent state");
+        }
+
+        fn stop_immediately(&mut self, _vm_id: u64) -> Result<(), String> {
+            panic!("recovery stopped a VM from inconsistent state");
+        }
+
+        fn check_running(&mut self, _vm_id: u64) -> Result<bool, String> {
+            panic!("recovery queried a VM from inconsistent state");
+        }
+    }
+
+    // `SharedStore` does not validate, so the manager must do it.
+    let store = SharedStore::default();
+    let stored = Rc::clone(&store.snapshot);
+    let snapshot = snapshot_with_one_volume_in_two_vms(VmState::Running);
+    *stored.borrow_mut() = Some(snapshot.clone());
+
+    let recovered = HypervisorManager::with_store(
+        UntouchableBackend,
+        ResourceLedger::new(vm_config(4, 4096)),
+        Box::new(store),
+    );
+
+    assert!(matches!(recovered, Err(HypervisorError::Store(_))));
+    assert_eq!(*stored.borrow(), Some(snapshot));
+}
+
 #[test]
 fn file_store_round_trips_a_versioned_manager_snapshot() {
     let directory = test_directory("round-trip");

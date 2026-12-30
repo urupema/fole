@@ -198,6 +198,62 @@ fn successful_detach_persists_the_remaining_storage_set() {
     );
 }
 
+fn register_second_vm(manager: &mut HypervisorManager<Backend>) {
+    manager
+        .register(
+            8,
+            VmConfig {
+                vcpus: 1,
+                memory_mib: 1024,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn one_volume_cannot_be_assigned_to_different_vms() {
+    let store = MemoryStore::default();
+    let saved = Rc::clone(&store.snapshot);
+    let mut manager = manager(store);
+    register_second_vm(&mut manager);
+    let mut owned = attachment(70, "data0", StorageRole::Data);
+    owned.access = StorageAccess::ReadOnly;
+    manager.attach_storage(7, owned.clone()).unwrap();
+    let kept = attachment(80, "boot0", StorageRole::Boot);
+    manager.attach_storage(8, kept.clone()).unwrap();
+    let before = saved.borrow().clone();
+
+    // A different guest device ID and read-only access do not permit sharing.
+    let mut shared = attachment(70, "data1", StorageRole::Data);
+    shared.access = StorageAccess::ReadOnly;
+    let attached = manager.attach_storage(8, shared.clone());
+    assert!(attached.is_err(), "volume 70 was assigned to VMs 7 and 8");
+    let replaced = manager.set_storage_attachments(8, vec![shared]);
+    assert!(replaced.is_err(), "volume 70 was assigned to VMs 7 and 8");
+
+    assert_eq!(manager.storage_attachments(7), Some(&[owned][..]));
+    assert_eq!(manager.storage_attachments(8), Some(&[kept][..]));
+    assert_eq!(*saved.borrow(), before);
+}
+
+#[test]
+fn a_vm_can_update_its_own_volume_and_release_it_to_another_vm() {
+    let mut manager = manager(MemoryStore::default());
+    register_second_vm(&mut manager);
+    let volume = attachment(70, "data0", StorageRole::Data);
+    manager.attach_storage(7, volume.clone()).unwrap();
+
+    let mut read_only = volume.clone();
+    read_only.access = StorageAccess::ReadOnly;
+    let updated = vec![read_only, attachment(71, "data1", StorageRole::Data)];
+    manager.set_storage_attachments(7, updated.clone()).unwrap();
+    assert_eq!(manager.storage_attachments(7), Some(&updated[..]));
+
+    manager.detach_storage(7, 70).unwrap();
+    manager.attach_storage(8, volume.clone()).unwrap();
+    assert_eq!(manager.storage_attachments(8), Some(&[volume][..]));
+}
+
 #[derive(Default)]
 struct NoStorageBackend {
     started: bool,

@@ -300,6 +300,18 @@ assignments.
 The QEMU adapter requires a matching launch disk for each attachment, checks
 access-mode parity, and maps the boot role to QEMU boot order.
 
+**A volume ID belongs to at most one VM per manager.** Assigning an ID that another
+registered VM already has returns `VolumeAlreadyConfigured`, whatever the device ID,
+role, or access mode. The owner can change its own attachment, and detaching releases
+the ID. Snapshot validation applies the same rule, so the file store neither loads nor
+saves a shared ID, and recovery fails before it contacts the backend. State files
+written earlier with a shared ID, including older format versions, are refused as a
+whole. Fole does not choose an owner; an operator must correct the saved state.
+
+This compares only the numbers supplied by the consumer within one manager and its
+snapshot. It does not detect two IDs that name the same storage, and it does not
+coordinate other managers, processes, or hosts.
+
 **Exact local storage aliases are checked across VMs.** Before changing attachment
 metadata or starting a VM, the manager asks the backend to validate the complete
 assignment set. QEMU compares existing regular-file targets by filesystem and
