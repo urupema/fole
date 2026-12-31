@@ -323,16 +323,21 @@ fn configured_vm_cannot_be_configured_again() {
 }
 
 /// Launches of a stand-in QEMU that sleeps and holds whatever a real one would grab.
-/// These use inputs only: a display group needs a live VFIO device, so unit tests in
-/// `src/qemu/backend.rs` cover both together.
+/// None uses a display group, which needs a live VFIO device. Unit tests in
+/// `src/qemu/backend.rs` cover a group together with inputs.
 mod process {
     use super::*;
     use fole::{
         capabilities::IsolationProfile,
+        device::{
+            DeviceAssignmentError, DeviceAssignmentLedger, DeviceDescriptor, DeviceHealth,
+            PreemptionAction,
+        },
         device_policy::DeviceProfile,
         lifecycle::VmState,
         manager::{HypervisorError, HypervisorManager, VmBackend},
         persistence::{ManagerSnapshot, ManagerStore, StoreError},
+        qemu::QemuVhostUserDeviceConfig,
         reservation::ResourceLedger,
     };
     use std::{
@@ -443,7 +448,8 @@ mod process {
     }
 
     /// Serves one QMP session for the sleeping process. `answer` gets each command
-    /// and the PID, and returns the response member. Returns the commands received.
+    /// and the PID, and returns the response member, [`SILENT`], or [`DISCONNECT`].
+    /// Returns the commands received.
     fn serve(
         runtime: &Path,
         answer: impl Fn(&str, &str) -> &'static str + Send + 'static,
@@ -471,6 +477,11 @@ mod process {
                     answer(&command, &pid)
                 };
                 received.lock().unwrap().push(command);
+                match member {
+                    SILENT => continue,
+                    DISCONNECT => return,
+                    _ => {}
+                }
                 let reply = format!("{{{member}, \"id\": \"{}\"}}\r\n", field("id"));
                 if stream.write_all(reply.as_bytes()).is_err() {
                     return;
@@ -481,6 +492,10 @@ mod process {
     }
 
     const ACCEPTED: &str = r#""return": {}"#;
+    /// Leaves the command without a response.
+    const SILENT: &str = "silent";
+    /// Closes the session instead of responding.
+    const DISCONNECT: &str = "disconnect";
     const REFUSED: &str = r#""error": {"class": "GenericError", "desc": "refused"}"#;
 
     fn assert_stop_ends_the_process(name: &str, answer: &'static str) {
@@ -533,9 +548,342 @@ mod process {
         assert_eq!(stopped, Ok(()));
         assert_eq!(
             *commands.lock().unwrap(),
-            ["qmp_capabilities", "query-name", "system_powerdown"]
+            [
+                "qmp_capabilities",
+                "query-name",
+                "query-status",
+                "system_powerdown"
+            ]
         );
         std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    const SUSPENDED: &str = r#""return": {"status": "suspended", "running": false}"#;
+    const RUNNING: &str = r#""return": {"status": "running", "running": true}"#;
+
+    /// Stops a VM without inputs and returns the commands sent for the stop. The
+    /// peer answers through `answer`, which gets each command and how many times it
+    /// was sent, and ends the process if it returns `None`.
+    fn commands_of_stop(
+        name: &str,
+        grace: Duration,
+        answer: impl Fn(&str, usize) -> Option<&'static str> + Send + 'static,
+    ) -> (Result<(), String>, Vec<String>) {
+        let (backend, runtime) = backend_running(name, SLEEP, false);
+        let mut backend = backend.with_shutdown_timeout(grace);
+        let sent = Mutex::new(Vec::<String>::new());
+        let commands = serve(&runtime, move |command, pid| {
+            let mut sent = sent.lock().unwrap();
+            sent.push(command.into());
+            let count = sent.iter().filter(|earlier| *earlier == command).count();
+            answer(command, count).unwrap_or_else(|| {
+                kill(pid);
+                ACCEPTED
+            })
+        });
+        start(&mut backend).unwrap();
+
+        let stopped = backend.stop(VM);
+
+        if is_alive(&pid(&runtime)) {
+            backend.stop_immediately(VM).unwrap();
+        }
+        std::fs::remove_dir_all(runtime).unwrap();
+        let commands = commands.lock().unwrap()[2..].to_vec();
+        (stopped, commands)
+    }
+
+    #[test]
+    fn stop_wakes_a_suspended_guest_before_it_requests_powerdown() {
+        let (stopped, commands) = commands_of_stop(
+            "desktop-stop-suspended",
+            Duration::from_secs(20),
+            |command, _| match command {
+                "query-status" => Some(SUSPENDED),
+                "system_wakeup" => Some(ACCEPTED),
+                _ => None,
+            },
+        );
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(
+            commands,
+            ["query-status", "system_wakeup", "system_powerdown"]
+        );
+    }
+
+    #[test]
+    fn stop_requests_powerdown_although_the_guest_cannot_be_woken() {
+        let (stopped, commands) = commands_of_stop(
+            "desktop-stop-no-wakeup",
+            Duration::from_secs(20),
+            |command, _| match command {
+                "query-status" => Some(SUSPENDED),
+                "system_wakeup" => Some(REFUSED),
+                _ => None,
+            },
+        );
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(
+            commands,
+            ["query-status", "system_wakeup", "system_powerdown"]
+        );
+    }
+
+    #[test]
+    fn stop_repeats_a_powerdown_request_that_the_guest_ignored() {
+        let (stopped, commands) = commands_of_stop(
+            "desktop-stop-repeat",
+            Duration::from_secs(3),
+            |command, count| match (command, count) {
+                ("query-status", _) => Some(RUNNING),
+                ("system_powerdown", 1) => Some(ACCEPTED),
+                _ => None,
+            },
+        );
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(
+            commands,
+            [
+                "query-status",
+                "system_powerdown",
+                "query-status",
+                "system_powerdown"
+            ]
+        );
+    }
+
+    /// Manages a started VM without inputs whose QMP peer answers through `answer`.
+    fn started_manager(
+        name: &str,
+        grace: Duration,
+        answer: impl Fn(&str, &str) -> &'static str + Send + 'static,
+    ) -> (
+        HypervisorManager<QemuBackend>,
+        Arc<Mutex<Vec<String>>>,
+        PathBuf,
+    ) {
+        let (backend, runtime) = backend_running(name, SLEEP, false);
+        let commands = serve(&runtime, answer);
+        let resources = VmConfig {
+            vcpus: 1,
+            memory_mib: 64,
+        };
+        let mut manager = HypervisorManager::new(
+            backend.with_shutdown_timeout(grace),
+            ResourceLedger::new(resources),
+        );
+        manager.register(VM, resources).unwrap();
+        manager.start(VM).unwrap();
+        assert_eq!(manager.resources().available().vcpus, 0);
+        (manager, commands, runtime)
+    }
+
+    #[test]
+    fn manager_stop_wakes_a_suspended_guest_and_repeats_until_it_powers_off() {
+        let requests = Mutex::new(0);
+        let (mut manager, commands, runtime) = started_manager(
+            "manager-stop-suspended",
+            Duration::from_secs(3),
+            move |command, pid| match command {
+                "query-status" => SUSPENDED,
+                "system_powerdown" => {
+                    let mut requests = requests.lock().unwrap();
+                    *requests += 1;
+                    // The guest misses the first request while it wakes up.
+                    if *requests == 2 {
+                        kill(pid);
+                    }
+                    ACCEPTED
+                }
+                _ => ACCEPTED,
+            },
+        );
+
+        let stopped = manager.stop(VM);
+
+        kill(&pid(&runtime));
+        std::fs::remove_dir_all(runtime).unwrap();
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(manager.state(VM), Some(VmState::Stopped));
+        assert_eq!(manager.resources().available().vcpus, 1);
+        assert_eq!(
+            commands.lock().unwrap()[2..],
+            [
+                "query-status",
+                "system_wakeup",
+                "system_powerdown",
+                "query-status",
+                "system_wakeup",
+                "system_powerdown"
+            ]
+        );
+    }
+
+    #[test]
+    fn manager_stop_sends_nothing_to_a_guest_that_already_stopped() {
+        let (mut manager, commands, runtime) = started_manager(
+            "manager-stop-already-stopped",
+            Duration::from_secs(20),
+            |_, _| ACCEPTED,
+        );
+        let pid = pid(&runtime);
+        kill(&pid);
+        // The backend has not reaped its child yet, so the exit shows as a zombie.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap()
+            .contains(") Z ")
+        {
+            assert!(Instant::now() < deadline, "the process did not exit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let stopped = manager.stop(VM);
+        let repeated = manager.stop(VM);
+
+        std::fs::remove_dir_all(runtime).unwrap();
+        assert_eq!(stopped, Ok(()));
+        assert!(
+            matches!(repeated, Err(HypervisorError::Lifecycle(_))),
+            "{repeated:?}"
+        );
+        assert_eq!(manager.state(VM), Some(VmState::Stopped));
+        assert_eq!(manager.resources().available().vcpus, 1);
+        assert_eq!(
+            *commands.lock().unwrap(),
+            ["qmp_capabilities", "query-name"]
+        );
+    }
+
+    /// For example a guest whose power button is configured to suspend it.
+    #[test]
+    fn stop_wakes_a_guest_that_suspended_after_the_first_request() {
+        let (stopped, commands) = commands_of_stop(
+            "desktop-stop-late-suspend",
+            Duration::from_secs(3),
+            |command, count| match (command, count) {
+                ("query-status", 1) => Some(RUNNING),
+                ("query-status", _) => Some(SUSPENDED),
+                ("system_powerdown", 1) | ("system_wakeup", _) => Some(ACCEPTED),
+                _ => None,
+            },
+        );
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(
+            commands,
+            [
+                "query-status",
+                "system_powerdown",
+                "query-status",
+                "system_wakeup",
+                "system_powerdown"
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_limits_powerdown_requests_and_still_quits_after_the_grace_period() {
+        let begun = Instant::now();
+        let (stopped, commands) = commands_of_stop(
+            "desktop-stop-bounded",
+            Duration::from_millis(1500),
+            |command, count| match (command, count) {
+                ("quit", _) => None,
+                // Failed repeats must not end the stop early.
+                ("system_powerdown", 2..) => Some(REFUSED),
+                _ => Some(ACCEPTED),
+            },
+        );
+        assert_eq!(stopped, Ok(()));
+        assert!(begun.elapsed() >= Duration::from_millis(1500));
+        let sent = |name: &str| commands.iter().filter(|command| *command == name).count();
+        assert_eq!(sent("system_powerdown"), 3, "{commands:?}");
+        assert_eq!(sent("system_wakeup"), 0, "{commands:?}");
+        assert_eq!(commands.last().unwrap(), "quit");
+    }
+
+    /// Each command can wait two seconds, so repeats could outlast the grace period.
+    #[test]
+    fn stop_quits_on_time_although_qmp_stops_answering() {
+        for unanswered in ["query-status", "system_wakeup", "system_powerdown"] {
+            let begun = Instant::now();
+            let (stopped, commands) = commands_of_stop(
+                &format!("desktop-stop-silent-{unanswered}"),
+                Duration::from_millis(600),
+                move |command, count| match command {
+                    "quit" => None,
+                    _ if command == unanswered && count > 1 => Some(SILENT),
+                    "query-status" => Some(SUSPENDED),
+                    _ => Some(ACCEPTED),
+                },
+            );
+            let elapsed = begun.elapsed();
+            assert_eq!(stopped, Ok(()), "{unanswered}");
+            assert_eq!(commands.last().unwrap(), "quit", "{unanswered}");
+            assert!(elapsed >= Duration::from_millis(600), "{elapsed:?}");
+            assert!(
+                elapsed < Duration::from_millis(1900),
+                "{unanswered}: quit was delayed to {elapsed:?}"
+            );
+        }
+    }
+
+    /// QEMU closes QMP shortly before its process can be reaped.
+    #[test]
+    fn stop_confirms_an_exit_that_interrupts_the_first_request() {
+        for interrupted in ["query-status", "system_powerdown"] {
+            let name = format!("desktop-stop-exiting-{interrupted}");
+            let (backend, runtime) = backend_running(&name, SLEEP, false);
+            let mut backend = backend.with_shutdown_timeout(Duration::from_secs(20));
+            serve(&runtime, move |command, pid| {
+                if command != interrupted {
+                    return RUNNING;
+                }
+                let pid = pid.to_owned();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    kill(&pid);
+                });
+                DISCONNECT
+            });
+            start(&mut backend).unwrap();
+
+            let stopped = backend.stop(VM);
+
+            let running = backend.is_running(VM);
+            backend.stop_immediately(VM).unwrap();
+            std::fs::remove_dir_all(runtime).unwrap();
+            assert_eq!(stopped, Ok(()), "{interrupted}");
+            assert_eq!(running, Ok(false), "{interrupted}");
+        }
+    }
+
+    /// Without QMP nothing can ask the guest to shut down, so waiting out the grace
+    /// period would only block the manager.
+    #[test]
+    fn stop_that_loses_qmp_to_a_live_process_fails_soon_and_keeps_owning_it() {
+        let (backend, runtime) = backend_running("desktop-stop-lost-qmp", SLEEP, false);
+        let mut backend = backend.with_shutdown_timeout(Duration::from_secs(20));
+        serve(&runtime, |_, _| DISCONNECT);
+        start(&mut backend).unwrap();
+        let pid = pid(&runtime);
+        let begun = Instant::now();
+
+        let stopped = backend.stop(VM);
+
+        let elapsed = begun.elapsed();
+        let alive = is_alive(&pid);
+        let running = backend.is_running(VM);
+        let retried = backend.stop_immediately(VM);
+        let alive_after_retry = is_alive(&pid);
+        kill(&pid);
+        std::fs::remove_dir_all(runtime).unwrap();
+        assert!(stopped.is_err());
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(alive);
+        assert_eq!(running, Ok(true));
+        assert_eq!(retried, Ok(()));
+        assert!(!alive_after_retry);
     }
 
     #[test]
@@ -602,6 +950,96 @@ mod process {
         assert_eq!(retried, Ok(()));
         assert!(!alive_after_retry, "the inputs are still held");
         assert_eq!(manager.state(VM), Some(VmState::Stopped));
+        std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    /// The ledger tracks a paravirtual display here. The inputs are not in the ledger
+    /// and depend on the end of the process alone.
+    #[test]
+    fn preempted_desktop_process_ends_before_its_devices_can_be_taken_over() {
+        const DISPLAY: &str = "shared-display";
+        let (_, runtime) = backend_running("desktop-takeover", SLEEP, false);
+        let mut backend = QemuBackend::new(runtime.clone());
+        let config = QemuLaunchConfig {
+            executable: runtime.join("fake-qemu"),
+            ..launch()
+        };
+        let display = QemuVhostUserDeviceConfig {
+            device_id: DISPLAY.into(),
+            id: "display0".into(),
+            model: "vhost-user-gpu-pci".into(),
+            socket: runtime.join("display.sock"),
+            virtio_device_id: None,
+            queue_count: None,
+            queue_size: None,
+        };
+        backend
+            .configure_vm_with_vhost_user_devices(VM, config, vec![display])
+            .unwrap();
+        backend.set_inputs(VM, desktop().inputs).unwrap();
+        let resources = VmConfig {
+            vcpus: 1,
+            memory_mib: 64,
+        };
+        let inventory = vec![DeviceDescriptor {
+            device_id: DISPLAY.into(),
+            health: DeviceHealth::Ready,
+        }];
+        let ledger = Arc::new(Mutex::new(DeviceAssignmentLedger::new(inventory).unwrap()));
+        let mut manager = HypervisorManager::new(backend, ResourceLedger::new(resources));
+        manager.register(VM, resources).unwrap();
+        manager
+            .set_device_profile(VM, DeviceProfile::OwnerDesktop)
+            .unwrap();
+        let assignment = DeviceAssignment {
+            device_id: DISPLAY.into(),
+            guest_device_id: "display0".into(),
+        };
+        manager.attach_device(VM, assignment).unwrap();
+        manager.set_device_ledger(ledger.clone()).unwrap();
+        manager.reserve_devices(VM).unwrap();
+        // The guest ignores `quit`, so only a kill ends it.
+        serve(&runtime, |_, _| ACCEPTED);
+        manager.start(VM).unwrap();
+        let first = pid(&runtime);
+        let demand = ledger
+            .lock()
+            .unwrap()
+            .demand_for_host(DISPLAY, Duration::ZERO, Instant::now())
+            .unwrap();
+
+        let enforced = manager.enforce_host_demand(DISPLAY, Instant::now());
+
+        let alive = is_alive(&first);
+        kill(&first);
+        assert!(!alive, "the inputs are still held after {enforced:?}");
+        assert_eq!(enforced, Ok(PreemptionAction::AwaitQuiescence));
+        manager.release_devices(VM).unwrap();
+        assert_eq!(
+            manager.reserve_devices_from_host(VM, &[demand.id]),
+            Err(HypervisorError::DeviceAssignment(
+                DeviceAssignmentError::ReservedForHost(DISPLAY.into())
+            ))
+        );
+        ledger
+            .lock()
+            .unwrap()
+            .confirm_quiesced(DISPLAY, VM, demand.id)
+            .unwrap();
+        assert_eq!(manager.reserve_devices_from_host(VM, &[demand.id]), Ok(()));
+
+        std::fs::remove_file(runtime.join("fake-qemu.pid")).unwrap();
+        serve(&runtime, |_, _| ACCEPTED);
+        let restarted = manager.start(VM);
+
+        let second = pid(&runtime);
+        let alive = is_alive(&second);
+        let stopped = manager.stop_immediately(VM);
+        kill(&second);
+        assert_eq!(restarted, Ok(()));
+        assert!(alive);
+        assert_ne!(first, second);
+        assert_eq!(stopped, Ok(()));
         std::fs::remove_dir_all(runtime).unwrap();
     }
 

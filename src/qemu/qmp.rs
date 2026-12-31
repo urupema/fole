@@ -125,7 +125,7 @@ impl QmpSession {
         };
         let name = session
             .negotiate(greeted_by)
-            .and_then(|()| session.query("query-name"))
+            .and_then(|()| session.query("query-name", "name", None))
             .map_err(|error| QmpConnectError::Other(error.to_string()))?;
         if !expected.matches(name.as_deref()) {
             return Err(QmpConnectError::Foreign);
@@ -144,16 +144,38 @@ impl QmpSession {
 
     /// Runs a command without arguments and waits for its own response.
     pub(super) fn execute(&mut self, command: &str) -> Result<(), QmpError> {
-        self.query(command).map(|_| ())
+        self.query(command, "", None).map(|_| ())
     }
 
-    /// Like [`Self::execute`], and returns the `name` in the response, if any.
-    fn query(&mut self, command: &str) -> Result<Option<String>, QmpError> {
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+    /// Asks the guest to power off as [`Self::execute`] does with `system_powerdown`,
+    /// after waking it if it is suspended. A suspended guest cannot see the request.
+    ///
+    /// A failed status query or wakeup does not prevent the request. No response is
+    /// awaited after `until`, if given, but the request is still sent.
+    pub(super) fn request_powerdown(&mut self, until: Option<Instant>) -> Result<(), QmpError> {
+        let status = self.query("query-status", "status", until);
+        if matches!(status, Ok(Some(status)) if status == "suspended") {
+            let _ = self.query("system_wakeup", "", until);
+        }
+        self.query("system_powerdown", "", until).map(|_| ())
+    }
+
+    /// Like [`Self::execute`], and returns the string `member` of the response, if any.
+    /// Waits for the response until `until` at most, if that is earlier than usual.
+    fn query(
+        &mut self,
+        command: &str,
+        member: &str,
+        until: Option<Instant>,
+    ) -> Result<Option<String>, QmpError> {
+        let timeout = Instant::now() + COMMAND_TIMEOUT;
+        let deadline = until.map_or(timeout, |until| until.min(timeout));
         let id = self.send(command, None)?;
         loop {
             match self.next_message(deadline)? {
-                Message::Return { reply, name } if reply.as_ref() == Some(&id) => return Ok(name),
+                Message::Return { reply, mut result } if reply.as_ref() == Some(&id) => {
+                    return Ok(result.remove(member).and_then(Json::into_string))
+                }
                 Message::Error { reply, text } if answers(&reply, &id) => {
                     return Err(QmpError::Response(text))
                 }
@@ -280,7 +302,8 @@ fn encode_string(value: &str) -> String {
 enum Message {
     Return {
         reply: Option<String>,
-        name: Option<String>,
+        /// Empty if the command returned something other than an object.
+        result: BTreeMap<String, Json>,
     },
     Error {
         reply: Option<String>,
@@ -298,11 +321,11 @@ fn parse_message(line: String) -> Result<Message, QmpError> {
         return Ok(Message::Error { reply, text: line });
     }
     if let Some(result) = object.remove("return") {
-        let name = match result {
-            Json::Object(mut result) => result.remove("name").and_then(Json::into_string),
-            _ => None,
+        let result = match result {
+            Json::Object(result) => result,
+            _ => BTreeMap::new(),
         };
-        return Ok(Message::Return { reply, name });
+        return Ok(Message::Return { reply, result });
     }
     let event = object.remove("event").and_then(Json::into_string);
     // QEMU also reports internal child devices, which have a path but no ID.

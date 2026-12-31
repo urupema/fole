@@ -11,7 +11,7 @@ use crate::{
     capabilities::IsolationProfile,
     device::{
         validate_device_assignments, DeviceAssignment, DeviceAssignmentError,
-        DeviceAssignmentLedger, PreemptionAction, PreemptionError,
+        DeviceAssignmentLedger, HostDemandId, PreemptionAction, PreemptionError,
     },
     device_policy::{DeviceClass, DeviceProfile},
     lifecycle::{transition, LifecycleError, VmEvent, VmState},
@@ -320,6 +320,12 @@ impl std::fmt::Display for AuthorizedRecoveryError {
 
 impl std::error::Error for AuthorizedRecoveryError {}
 
+/// Device ledger entries that recovery added, by VM identity.
+///
+/// A listed VM lacked an owner entry, so it must not keep running. A VM leaves the
+/// list when a recovery stop is attempted, because its entries then stay.
+type RetainedDevices = BTreeMap<u64, Vec<DeviceAssignment>>;
+
 /// Authorization failures collected while checking every registered VM.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AuthorizationBatchError {
@@ -399,8 +405,9 @@ impl<B: VmBackend> HypervisorManager<B> {
     ///
     /// Such a start then requires every assigned device to be known, Ready, owned
     /// by that VM, and free of host demands. The manager assigns and releases devices
-    /// only in [`Self::reserve_devices`] and [`Self::release_devices`], never as part
-    /// of a start or stop. A VM stop or a confirmed QEMU unplug does not confirm
+    /// only in [`Self::reserve_devices`], [`Self::reserve_devices_from_host`], and
+    /// [`Self::release_devices`], never as part of a start or stop, except that a
+    /// recovery records missing owners. A VM stop or a confirmed QEMU unplug does not confirm
     /// quiescence. VMs without device assignments are not gated. Outstanding
     /// demands are enforced only by [`Self::enforce_host_demand`].
     ///
@@ -463,6 +470,19 @@ impl<B: VmBackend> HypervisorManager<B> {
     /// from current observations, assign each device to its recorded VM, and
     /// repeat any host demand that is still needed. The recovery stop does not
     /// release ledger ownership or confirm quiescence.
+    ///
+    /// Before any VM is checked, each VM not recorded as `Stopped` becomes the owner
+    /// of its recorded devices that the ledger lists without an owner, whatever their
+    /// health. This prevents another manager from claiming a device that may still be
+    /// in use. It is no evidence that the VM is live and does not let it keep running.
+    /// A device the ledger gives to another VM is left there.
+    ///
+    /// If recovery succeeds, the entries added for a VM that the backend reported as
+    /// exited are removed again. Those of a VM that was stopped stay until
+    /// [`Self::release_devices`]. If recovery fails after the state was loaded and
+    /// validated, all of them stay, including those of VMs that were not checked. A
+    /// later attempt with the same ledger then finds these VMs as owners. If the state
+    /// cannot be loaded or is invalid, the VMs are unknown and nothing is added.
     pub fn with_store_and_device_ledger(
         backend: B,
         resources: ResourceLedger,
@@ -482,7 +502,8 @@ impl<B: VmBackend> HypervisorManager<B> {
     /// in VM ID order, even after an earlier one failed:
     ///
     /// - `Valid`: the ordinary recovery rules apply, including backend support and
-    ///   the optional device ledger of [`Self::with_store_and_device_ledger`].
+    ///   the optional device ledger of [`Self::with_store_and_device_ledger`]. Missing
+    ///   device owners are recorded as described there, whatever the decision.
     /// - `Expired` (including a missing lease) or a controller error: the VM is
     ///   stopped immediately and becomes `Stopped`.
     /// - `Revoked`: credentials are invalidated first, even if the VM already
@@ -535,6 +556,7 @@ impl<B: VmBackend> HypervisorManager<B> {
             return Ok(());
         };
         snapshot.validate().map_err(store_error)?;
+        let mut retained = self.retain_recovery_devices(&snapshot.vms);
 
         // Nothing in this loop may return early: a later VM could be unauthorized.
         for persisted in &snapshot.vms {
@@ -542,9 +564,19 @@ impl<B: VmBackend> HypervisorManager<B> {
                 VmState::Stopped
             } else {
                 let (state, failure) = if persisted.state == VmState::Failed {
-                    self.recover_failed_vm(persisted, controller, credential_invalidator)
+                    self.recover_failed_vm(
+                        persisted,
+                        &mut retained,
+                        controller,
+                        credential_invalidator,
+                    )
                 } else {
-                    self.recover_active_vm(persisted, controller, credential_invalidator)
+                    self.recover_active_vm(
+                        persisted,
+                        &mut retained,
+                        controller,
+                        credential_invalidator,
+                    )
                 };
                 if failure != AuthorizedRecoveryFailure::default() {
                     failures.insert(persisted.vm_id, failure);
@@ -565,6 +597,7 @@ impl<B: VmBackend> HypervisorManager<B> {
         if self.snapshot() != snapshot {
             self.persist()?;
         }
+        self.forget_exited_vm_devices(&retained);
         Ok(())
     }
 
@@ -573,6 +606,7 @@ impl<B: VmBackend> HypervisorManager<B> {
     fn recover_active_vm(
         &mut self,
         persisted: &VmSnapshot,
+        retained: &mut RetainedDevices,
         controller: &mut dyn RuntimeAuthorizationController,
         credential_invalidator: &mut dyn CredentialInvalidator,
     ) -> (VmState, AuthorizedRecoveryFailure) {
@@ -591,7 +625,7 @@ impl<B: VmBackend> HypervisorManager<B> {
         let state = match liveness {
             Ok(false) if stopping => VmState::Stopped,
             Ok(false) => VmState::Failed,
-            Ok(true) if authorized && self.can_keep_running(persisted) => {
+            Ok(true) if authorized && self.can_keep_running(persisted, retained) => {
                 if stopping {
                     VmState::Stopping
                 } else {
@@ -600,7 +634,7 @@ impl<B: VmBackend> HypervisorManager<B> {
             }
             liveness => {
                 failure.liveness_check = liveness.err();
-                match self.backend.stop_immediately(vm_id) {
+                match self.stop_recovered_vm(persisted, retained) {
                     Ok(()) if authorized => VmState::Failed,
                     Ok(()) => VmState::Stopped,
                     Err(error) => {
@@ -619,6 +653,7 @@ impl<B: VmBackend> HypervisorManager<B> {
     fn recover_failed_vm(
         &mut self,
         persisted: &VmSnapshot,
+        retained: &mut RetainedDevices,
         controller: &mut dyn RuntimeAuthorizationController,
         credential_invalidator: &mut dyn CredentialInvalidator,
     ) -> (VmState, AuthorizedRecoveryFailure) {
@@ -636,7 +671,7 @@ impl<B: VmBackend> HypervisorManager<B> {
             Ok(false) => (VmState::Failed, failure),
             running => {
                 failure.liveness_check = running.err();
-                match self.backend.stop_immediately(vm_id) {
+                match self.stop_recovered_vm(persisted, retained) {
                     Ok(()) if authorized => (VmState::Failed, failure),
                     Ok(()) => (VmState::Stopped, failure),
                     Err(error) => {
@@ -658,6 +693,8 @@ impl<B: VmBackend> HypervisorManager<B> {
             return Ok(manager);
         };
         snapshot.validate().map_err(store_error)?;
+        // Everything after this can return early and leave later VMs unchecked.
+        let mut retained = manager.retain_recovery_devices(&snapshot.vms);
 
         for persisted in &snapshot.vms {
             let state = match persisted.state {
@@ -665,7 +702,7 @@ impl<B: VmBackend> HypervisorManager<B> {
                 VmState::Failed => match manager.backend.check_running(persisted.vm_id) {
                     Ok(false) => VmState::Failed,
                     Ok(true) | Err(_) => {
-                        if manager.backend.stop_immediately(persisted.vm_id).is_ok() {
+                        if manager.stop_recovered_vm(persisted, &mut retained).is_ok() {
                             VmState::Failed
                         } else {
                             VmState::Stopping
@@ -673,14 +710,14 @@ impl<B: VmBackend> HypervisorManager<B> {
                     }
                 },
                 VmState::Starting | VmState::Running => {
-                    if manager
+                    let running = manager
                         .backend
                         .check_running(persisted.vm_id)
-                        .map_err(HypervisorError::Backend)?
-                    {
-                        match manager.can_keep_running(persisted) {
+                        .map_err(HypervisorError::Backend)?;
+                    if running {
+                        match manager.can_keep_running(persisted, &retained) {
                             true => VmState::Running,
-                            false => match manager.backend.stop_immediately(persisted.vm_id) {
+                            false => match manager.stop_recovered_vm(persisted, &mut retained) {
                                 Ok(()) => VmState::Failed,
                                 Err(_) => VmState::Stopping,
                             },
@@ -690,13 +727,13 @@ impl<B: VmBackend> HypervisorManager<B> {
                     }
                 }
                 VmState::Stopping => {
-                    if manager
+                    let running = manager
                         .backend
                         .check_running(persisted.vm_id)
-                        .map_err(HypervisorError::Backend)?
-                    {
-                        if !manager.can_keep_running(persisted)
-                            && manager.backend.stop_immediately(persisted.vm_id).is_ok()
+                        .map_err(HypervisorError::Backend)?;
+                    if running {
+                        if !manager.can_keep_running(persisted, &retained)
+                            && manager.stop_recovered_vm(persisted, &mut retained).is_ok()
                         {
                             VmState::Failed
                         } else {
@@ -721,12 +758,59 @@ impl<B: VmBackend> HypervisorManager<B> {
         if manager.snapshot() != snapshot {
             manager.persist()?;
         }
+        manager.forget_exited_vm_devices(&retained);
         Ok(manager)
     }
 
+    /// Records each VM not persisted as `Stopped` as the owner of its devices that the
+    /// ledger lists without one, and returns the added entries.
+    ///
+    /// The rebuilt ledger can lack them, and any of these VMs may be live. This runs
+    /// before any of them is checked, because recovering one can take long or end
+    /// recovery, and another manager on the same ledger must not claim them meanwhile.
+    fn retain_recovery_devices(&self, vms: &[VmSnapshot]) -> RetainedDevices {
+        let mut retained = RetainedDevices::new();
+        // Nothing can be claimed through a poisoned lock.
+        if let Some(Ok(mut ledger)) = self.device_ledger.as_deref().map(Mutex::lock) {
+            for vm in vms.iter().filter(|vm| vm.state != VmState::Stopped) {
+                let added = ledger.retain_unowned(vm.vm_id, &vm.device_assignments);
+                if !added.is_empty() {
+                    retained.insert(vm.vm_id, added);
+                }
+            }
+        }
+        retained
+    }
+
+    /// Removes the entries added for VMs that the backend reported as exited, once
+    /// recovery can no longer fail.
+    ///
+    /// Every other listed VM was live or unknown, so a stop took it off the list.
+    fn forget_exited_vm_devices(&self, retained: &RetainedDevices) {
+        if let Some(Ok(mut ledger)) = self.device_ledger.as_deref().map(Mutex::lock) {
+            for (vm_id, added) in retained {
+                ledger.forget_retained(*vm_id, added);
+            }
+        }
+    }
+
+    /// Stops a persisted VM that may be live. Its retained devices stay owned, even
+    /// after a confirmed stop.
+    fn stop_recovered_vm(
+        &mut self,
+        persisted: &VmSnapshot,
+        retained: &mut RetainedDevices,
+    ) -> Result<(), String> {
+        retained.remove(&persisted.vm_id);
+        self.backend.stop_immediately(persisted.vm_id)
+    }
+
     /// Reports whether a live persisted VM still has the support it needs.
-    fn can_keep_running(&self, vm: &VmSnapshot) -> bool {
-        self.backend.validate_profile(vm.profile).is_ok()
+    ///
+    /// Entries that recovery itself added to the device ledger grant nothing.
+    fn can_keep_running(&self, vm: &VmSnapshot, retained: &RetainedDevices) -> bool {
+        !retained.contains_key(&vm.vm_id)
+            && self.backend.validate_profile(vm.profile).is_ok()
             && self
                 .backend
                 .validate_storage(vm.vm_id, &vm.storage_attachments)
@@ -1156,11 +1240,38 @@ impl<B: VmBackend> HypervisorManager<B> {
     /// Returns [`HypervisorError::DeviceBusy`] unless the VM is `Stopped`. The
     /// caller must not hold the ledger lock.
     pub fn reserve_devices(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
+        self.reserve_devices_from_host(vm_id, &[])
+    }
+
+    /// Reserves devices as [`Self::reserve_devices`] does, and takes over those that
+    /// the host obtained through the listed demands.
+    ///
+    /// Use this to hand preempted devices to a VM, such as the owner's desktop.
+    /// Ending the host use and claiming the devices is one step under the ledger lock,
+    /// so nothing else sharing the ledger can claim one in between.
+    ///
+    /// Reservations from [`DeviceAssignmentLedger::reserve_idle_for_host`] are listed
+    /// and taken over like demands.
+    ///
+    /// Each demanded device needs a listed demand that an adapter has confirmed as
+    /// quiesced, and its previous VM must have released it. Otherwise
+    /// [`HypervisorError::DeviceAssignment`] is returned, no device is claimed, and
+    /// every demand stays in force. Devices without a demand are claimed as usual.
+    /// Listed demands on other devices, or that already ended, have no effect.
+    ///
+    /// Pass only demands whose host use is over: listing one states that the host
+    /// stopped using the device, which is not checked. No VM is stopped or started,
+    /// and no driver or device is changed.
+    pub fn reserve_devices_from_host(
+        &mut self,
+        vm_id: u64,
+        demands: &[HostDemandId],
+    ) -> Result<(), HypervisorError> {
         let vm = self.stopped_vm(vm_id)?;
         self.check_device_classes(vm_id, vm.device_profile, &vm.device_assignments)?;
         let devices = vm.device_assignments.clone();
         self.lock_device_ledger()?
-            .assign(vm_id, devices)
+            .assign_from_host(vm_id, devices, demands)
             .map_err(HypervisorError::DeviceAssignment)
     }
 
@@ -1595,12 +1706,13 @@ impl<B: VmBackend> HypervisorManager<B> {
     }
 
     /// Polls one host demand in the configured device ledger and immediately stops
-    /// the VM it names once the checkpoint deadline has passed.
+    /// the VM it names once the checkpoint deadline has passed or the guest's answer
+    /// was accepted by [`DeviceAssignmentLedger::report_checkpoint`].
     ///
     /// Returns what the consumer must do next. It never returns
     /// [`PreemptionAction::StopGuest`], because the manager performs that stop:
     ///
-    /// - [`PreemptionAction::AwaitCheckpoint`]: the deadline has not passed and
+    /// - [`PreemptionAction::AwaitCheckpoint`]: the stop is not due and
     ///   nothing was stopped.
     /// - [`PreemptionAction::AwaitQuiescence`]: the manager records the VM as
     ///   inactive. **This does not show that the device is quiesced.**
@@ -1608,7 +1720,7 @@ impl<B: VmBackend> HypervisorManager<B> {
     ///   is not stopped, even if it is still running.
     ///
     /// After an error, call this again: while the demand is unconfirmed, every call
-    /// at or after the deadline retries a VM that is still `Running` or `Stopping`.
+    /// once the stop is due retries a VM that is still `Running` or `Stopping`.
     /// There is no timer, so the stop is only as timely as the calls.
     ///
     /// Inconsistent metadata does not suppress the host-priority stop. The
@@ -1616,6 +1728,10 @@ impl<B: VmBackend> HypervisorManager<B> {
     /// metadata names the device. An unregistered ledger owner is reported after
     /// known matching VMs have been stopped. The device remains blocked until an
     /// adapter independently confirms quiescence.
+    ///
+    /// A device held by [`DeviceAssignmentLedger::reserve_idle_for_host`] has no
+    /// checkpoint period, so a VM that recovery recorded as its owner, or that
+    /// conflicting metadata names, is stopped at once.
     ///
     /// The ledger lock is released before any backend or store call, so do not
     /// hold it when calling this. A confirmation arriving after the release does
@@ -1644,20 +1760,21 @@ impl<B: VmBackend> HypervisorManager<B> {
         ) {
             return Ok(action);
         }
-        let owner_vm_id = ledger
-            .demanded_vm(device_id)
-            .expect("demand was polled under the same lock");
+        // An idle reservation names no VM, unless recovery has found one since.
+        let owner_vm_id = ledger.demanded_vm(device_id);
         let mut stop_vm_ids = Vec::new();
-        if self
-            .vms
-            .get(&owner_vm_id)
-            .is_some_and(|vm| vm.state != VmState::Stopped)
-        {
-            stop_vm_ids.push(owner_vm_id);
+        if let Some(vm_id) = owner_vm_id {
+            if self
+                .vms
+                .get(&vm_id)
+                .is_some_and(|vm| vm.state != VmState::Stopped)
+            {
+                stop_vm_ids.push(vm_id);
+            }
         }
 
         for (vm_id, vm) in &self.vms {
-            if *vm_id != owner_vm_id
+            if Some(*vm_id) != owner_vm_id
                 && vm.state != VmState::Stopped
                 && vm
                     .device_assignments
@@ -1678,8 +1795,8 @@ impl<B: VmBackend> HypervisorManager<B> {
         if let Some(error) = stop_error {
             return Err(error);
         }
-        if !self.vms.contains_key(&owner_vm_id) {
-            return Err(HypervisorError::UnknownVm { vm_id: owner_vm_id });
+        if let Some(vm_id) = owner_vm_id.filter(|vm_id| !self.vms.contains_key(vm_id)) {
+            return Err(HypervisorError::UnknownVm { vm_id });
         }
         Ok(PreemptionAction::AwaitQuiescence)
     }

@@ -214,7 +214,10 @@ impl QemuBackend {
         }
     }
 
-    /// Sets the grace period between an ACPI powerdown request and QMP quit.
+    /// Sets the grace period between the first ACPI powerdown request and QMP quit.
+    ///
+    /// The request is repeated after one and two thirds of this period. A guest that
+    /// has to wake up first needs a period that covers its wakeup and its shutdown.
     pub fn with_shutdown_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.shutdown_timeout = timeout;
         self
@@ -694,6 +697,19 @@ impl QemuBackend {
         }
     }
 
+    /// Waits until the exit of a registered process is confirmed, and then drops its
+    /// session. Returns `false`, and keeps the process, if that takes until `deadline`.
+    fn wait_for_exit(&mut self, vm_id: u64, deadline: std::time::Instant) -> Result<bool, String> {
+        loop {
+            match self.is_running(vm_id) {
+                Ok(false) => return Ok(true),
+                Ok(true) if std::time::Instant::now() >= deadline => return Ok(false),
+                Ok(true) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+
     fn socket_path(&self, vm_id: u64) -> PathBuf {
         self.runtime_directory
             .join(format!("vm-{vm_id}"))
@@ -1147,8 +1163,17 @@ impl crate::manager::VmBackend for QemuBackend {
 
     /// Requests ACPI shutdown, then escalates to QMP quit after the configured grace period.
     ///
+    /// Each request first wakes a suspended guest. The request is repeated at most
+    /// twice within the grace period, because a guest can miss one, for example while
+    /// it wakes up. Repeats do not extend the grace period, even if QMP stops
+    /// answering. Success means that the process exited, not that the guest shut
+    /// down by itself.
+    ///
     /// A reattached process can be confirmed as stopped only through its process
     /// record. Without one, it receives the same requests but this returns an error.
+    ///
+    /// A failed first request ends the stop with an error and leaves the process
+    /// running, unless QMP was closed and the process exits within a second.
     ///
     /// A VM with evdev inputs holds the host's keyboard or mouse, so the user might
     /// not be able to retry. For such a VM a failed powerdown request does not end
@@ -1169,15 +1194,23 @@ impl crate::manager::VmBackend for QemuBackend {
             .get_mut(&vm_id)
             .unwrap()
             .qmp
-            .execute("system_powerdown");
+            .request_powerdown(None);
         match requested {
             Err(error) if !holds_inputs => {
+                // QEMU closes QMP shortly before its exit can be confirmed.
+                if error.is_disconnect()
+                    && self.wait_for_exit(vm_id, Instant::now() + Duration::from_secs(1))?
+                {
+                    return Ok(());
+                }
                 return Err(QemuBackendError::Qmp(error.to_string()).to_string());
             }
             // The guest may still have received a request that failed.
             _ => {}
         }
         let deadline = Instant::now() + self.shutdown_timeout;
+        let repeat_after = self.shutdown_timeout / 3;
+        let mut repeat_at = Instant::now() + repeat_after;
         loop {
             let managed = self
                 .processes
@@ -1192,34 +1225,27 @@ impl crate::manager::VmBackend for QemuBackend {
             if Instant::now() >= deadline {
                 break;
             }
+            if Instant::now() >= repeat_at {
+                // The first request decided whether the stop goes on. This one can
+                // fail because QEMU is exiting, which the next check finds out.
+                let _ = managed.qmp.request_powerdown(Some(deadline));
+                repeat_at = Instant::now() + repeat_after;
+            }
             std::thread::sleep(Duration::from_millis(25));
         }
 
         let managed = self.processes.get_mut(&vm_id).unwrap();
         let _ = managed.qmp.execute("quit");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let managed = self
-                .processes
-                .get_mut(&vm_id)
-                .expect("process remains registered during stop");
-            if process_exited(managed, vm_id, &socket, &identity_path, &self.host, &name)
-                .map_err(|error| error.to_string())?
-            {
-                self.forget_reaped(vm_id);
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                if holds_inputs && managed.child.is_some() {
-                    return self.stop_immediately(vm_id);
-                }
-                return Err(QemuBackendError::Process(
-                    "QEMU did not exit after the QMP quit escalation".into(),
-                )
-                .to_string());
-            }
-            std::thread::sleep(Duration::from_millis(25));
+        if self.wait_for_exit(vm_id, Instant::now() + Duration::from_secs(5))? {
+            return Ok(());
         }
+        if holds_inputs && self.processes[&vm_id].child.is_some() {
+            return self.stop_immediately(vm_id);
+        }
+        Err(
+            QemuBackendError::Process("QEMU did not exit after the QMP quit escalation".into())
+                .to_string(),
+        )
     }
 
     /// Sends QMP `quit` immediately, then kills an owned process if it does not exit.

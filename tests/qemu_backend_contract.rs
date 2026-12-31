@@ -1956,3 +1956,108 @@ fn real_qemu_that_exits_on_its_own_can_be_reset_and_started_again() {
     assert_eq!(restarted, Ok(()));
     assert_eq!(stopped, Ok(()));
 }
+
+/// Disk image with a boot sector for q35 with SeaBIOS. The first boot suspends to RAM. The wakeup has
+/// no resume vector, so the firmware boots it again, and it then powers off when the
+/// ACPI power button is pressed. A press before that is lost.
+#[cfg(unix)]
+fn suspending_guest() -> Vec<u8> {
+    let mut sector = vec![
+        0xfa, // cli
+        0xb0, 0x70, 0xe6, 0x70, 0xe4, 0x71, // al = CMOS byte 0x70, kept over wakeup
+        0x3c, 0x5a, 0x74, 0x0e, // if al == 0x5a, skip to the second boot
+        0xb0, 0x5a, 0xe6, 0x71, // CMOS byte 0x70 = 0x5a
+        0xba, 0x04, 0x06, 0xb8, 0x00, 0x24, 0xef, // PM1 control = sleep in S3
+        0xf4, 0xeb, 0xfd, // halt
+        0xba, 0x02, 0x06, 0xb8, 0x00, 0x01, 0xef, // PM1 enable = power button
+        0xba, 0x00, 0x06, // wait for the power button in PM1 status
+        0xed, 0xf6, 0xc4, 0x01, 0x74, 0xfa, //
+        0xba, 0x04, 0x06, 0xb8, 0x00, 0x20, 0xef, // PM1 control = power off
+        0xf4, 0xeb, 0xfd, // halt
+    ];
+    sector.resize(510, 0);
+    sector.extend([0x55, 0xaa]);
+    // SeaBIOS hangs on a virtio disk of a single sector.
+    sector.resize(1024 * 1024, 0);
+    sector
+}
+
+#[cfg(unix)]
+#[test]
+fn real_suspended_guest_is_woken_and_powers_itself_off() {
+    use fole::manager::VmBackend;
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+
+    if std::env::var_os("FOLE_QEMU_BINARY").is_none() {
+        return;
+    }
+    let directory = std::env::temp_dir().join(format!("fole-qemu-s3-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let image = directory.join("guest.raw");
+    std::fs::write(&image, suspending_guest()).unwrap();
+    let (executable, monitor) = qemu_with_second_monitor(&directory);
+    let mut backend = fole::qemu::QemuBackend::new(directory.join("runtime"))
+        .with_shutdown_timeout(Duration::from_secs(15));
+    let config = QemuLaunchConfig {
+        executable,
+        machine: "q35".into(),
+        cpu: "max".into(),
+        accelerator: QemuAccelerator::Tcg,
+        disks: vec![QemuDiskConfig {
+            id: "disk0".into(),
+            image,
+            format: DiskFormat::Raw,
+            read_only: false,
+        }],
+        networks: vec![],
+    };
+    backend.configure_vm(92, config).unwrap();
+    let resources = VmConfig {
+        vcpus: 1,
+        memory_mib: 64,
+    };
+    let boot = storage_attachment(1, "disk0", StorageRole::Boot, StorageAccess::ReadWrite);
+    backend
+        .start(92, resources, IsolationProfile::Standard, &[boot], &[], &[])
+        .unwrap();
+
+    let mut stream = std::os::unix::net::UnixStream::connect(&monitor).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    stream
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let suspended = loop {
+        stream
+            .write_all(b"{\"execute\":\"query-status\"}\n")
+            .unwrap();
+        let status = lines.find(|line| line.as_ref().map_or(true, |line| line.contains("status")));
+        if status.unwrap().unwrap().contains("\"suspended\"") {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let stopped = if suspended {
+        backend.stop(92)
+    } else {
+        backend.stop_immediately(92)
+    };
+
+    // QEMU has exited, so this ends with everything that it reported.
+    let events: Vec<String> = lines.map_while(Result::ok).collect();
+    std::fs::remove_dir_all(directory).unwrap();
+    assert!(suspended, "the guest never suspended");
+    assert_eq!(stopped, Ok(()));
+    let reported = |text: &str| events.iter().any(|event| event.contains(text));
+    assert!(reported("\"WAKEUP\""), "{events:#?}");
+    assert!(reported("\"guest-shutdown\""), "{events:#?}");
+    assert!(!reported("\"host-qmp-quit\""), "{events:#?}");
+}

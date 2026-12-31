@@ -3,8 +3,9 @@
 use std::time::{Duration, Instant};
 
 use fole::device::{
-    DeviceAssignment, DeviceAssignmentError, DeviceAssignmentLedger, DeviceDescriptor,
-    DeviceHealth, HostDemand, PreemptionAction, PreemptionError, MAX_CHECKPOINT_GRACE,
+    CheckpointOutcome, DeviceAssignment, DeviceAssignmentError, DeviceAssignmentLedger,
+    DeviceDescriptor, DeviceHealth, HostDemand, HostDemandId, PreemptionAction, PreemptionError,
+    MAX_CHECKPOINT_GRACE,
 };
 
 const VM: u64 = 10;
@@ -328,4 +329,461 @@ fn released_device_stays_reserved_for_the_host_until_host_use_ends() {
     assert!(!ledger.is_host_ready("gpu0"));
     ledger.assign(12, vec![assignment("gpu0")]).unwrap();
     assert_eq!(ledger.owner("gpu0"), Some(12));
+}
+
+const OUTCOMES: [CheckpointOutcome; 2] = [CheckpointOutcome::Saved, CheckpointOutcome::Refused];
+
+#[test]
+fn checkpoint_report_ends_the_grace_and_makes_the_stop_due_once() {
+    for outcome in OUTCOMES {
+        let mut ledger = ledger();
+        let start = Instant::now();
+        let demand = demand(&mut ledger, "gpu0", start);
+        assert_eq!(ledger.checkpoint_outcome("gpu0"), None);
+
+        ledger
+            .report_checkpoint("gpu0", VM, demand.id, outcome, start)
+            .unwrap();
+
+        assert_eq!(
+            ledger.poll_host_demand("gpu0", start),
+            Ok(PreemptionAction::StopGuest { vm_id: VM })
+        );
+        assert_eq!(
+            ledger.poll_host_demand("gpu0", start),
+            Ok(PreemptionAction::AwaitQuiescence)
+        );
+        assert_eq!(ledger.checkpoint_outcome("gpu0"), Some(outcome));
+    }
+}
+
+#[test]
+fn checkpoint_report_neither_makes_the_host_ready_nor_frees_the_device() {
+    for outcome in OUTCOMES {
+        let mut ledger = ledger();
+        let start = Instant::now();
+        let demand = demand(&mut ledger, "gpu0", start);
+        ledger
+            .report_checkpoint("gpu0", VM, demand.id, outcome, start)
+            .unwrap();
+
+        assert!(!ledger.is_host_ready("gpu0"));
+        assert_eq!(ledger.owner("gpu0"), Some(VM));
+        ledger.release(VM).unwrap();
+        assert_eq!(
+            ledger.assign(VM, vec![assignment("gpu0")]),
+            Err(DeviceAssignmentError::ReservedForHost("gpu0".into()))
+        );
+    }
+}
+
+#[test]
+fn checkpoint_report_is_accepted_only_before_the_deadline() {
+    let mut ledger = ledger();
+    let demand = demand(&mut ledger, "gpu0", Instant::now());
+
+    assert_eq!(
+        ledger.report_checkpoint(
+            "gpu0",
+            VM,
+            demand.id,
+            CheckpointOutcome::Saved,
+            demand.deadline
+        ),
+        Err(PreemptionError::CheckpointClosed("gpu0".into()))
+    );
+    assert_eq!(ledger.checkpoint_outcome("gpu0"), None);
+
+    ledger
+        .report_checkpoint(
+            "gpu0",
+            VM,
+            demand.id,
+            CheckpointOutcome::Saved,
+            demand.deadline - TICK,
+        )
+        .unwrap();
+}
+
+#[test]
+fn first_checkpoint_report_is_final() {
+    let mut ledger = ledger();
+    let start = Instant::now();
+    let demand = demand(&mut ledger, "gpu0", start);
+    ledger
+        .report_checkpoint("gpu0", VM, demand.id, CheckpointOutcome::Refused, start)
+        .unwrap();
+
+    assert_eq!(
+        ledger.report_checkpoint("gpu0", VM, demand.id, CheckpointOutcome::Saved, start),
+        Err(PreemptionError::CheckpointClosed("gpu0".into()))
+    );
+    assert_eq!(
+        ledger.checkpoint_outcome("gpu0"),
+        Some(CheckpointOutcome::Refused)
+    );
+    assert_eq!(
+        ledger.cancel_host_demand("gpu0", start),
+        Err(PreemptionError::CancellationClosed("gpu0".into()))
+    );
+}
+
+#[test]
+fn checkpoint_report_must_match_the_current_demand() {
+    let mut ledger = ledger();
+    let start = Instant::now();
+    let report = |ledger: &mut DeviceAssignmentLedger, device_id: &str, vm_id, demand_id| {
+        ledger.report_checkpoint(device_id, vm_id, demand_id, CheckpointOutcome::Saved, start)
+    };
+    let stale = demand(&mut ledger, "gpu0", start);
+    ledger.cancel_host_demand("gpu0", start).unwrap();
+    assert_eq!(
+        report(&mut ledger, "gpu0", VM, stale.id),
+        Err(PreemptionError::NoActiveDemand("gpu0".into()))
+    );
+    let current = demand(&mut ledger, "gpu0", start);
+    let other = demand(&mut ledger, "gpu1", start);
+
+    for (vm_id, demand_id) in [(VM, stale.id), (VM, other.id), (OTHER_VM, current.id)] {
+        assert_eq!(
+            report(&mut ledger, "gpu0", vm_id, demand_id),
+            Err(PreemptionError::ConfirmationMismatch("gpu0".into()))
+        );
+    }
+
+    assert_eq!(
+        ledger.poll_host_demand("gpu0", start),
+        Ok(PreemptionAction::AwaitCheckpoint {
+            deadline: current.deadline
+        })
+    );
+    assert_eq!(ledger.checkpoint_outcome("gpu0"), None);
+}
+
+#[test]
+fn checkpoint_report_cannot_revoke_a_confirmed_host_grant() {
+    let mut ledger = ledger();
+    let start = Instant::now();
+    let demand = demand(&mut ledger, "gpu0", start);
+    ledger.confirm_quiesced("gpu0", VM, demand.id).unwrap();
+
+    assert_eq!(
+        ledger.report_checkpoint("gpu0", VM, demand.id, CheckpointOutcome::Saved, start),
+        Err(PreemptionError::CheckpointClosed("gpu0".into()))
+    );
+    assert!(ledger.is_host_ready("gpu0"));
+}
+
+/// The owner's desktop needs `gpu2` while no VM holds it. Without a reservation, a
+/// training VM could claim it in the middle of the session.
+#[test]
+fn idle_device_reserved_for_the_host_cannot_be_assigned_until_host_use_ends() {
+    let mut ledger = ledger();
+    let reserved = Err(DeviceAssignmentError::ReservedForHost("gpu2".into()));
+
+    let id = ledger.reserve_idle_for_host("gpu2").unwrap();
+    assert_eq!(ledger.assign(12, vec![assignment("gpu2")]), reserved);
+    assert_eq!(
+        ledger.end_host_use("gpu2"),
+        Err(PreemptionError::HostNotReady("gpu2".into()))
+    );
+
+    ledger.confirm_idle_quiesced("gpu2", id).unwrap();
+    assert!(ledger.is_host_ready("gpu2"));
+    assert_eq!(ledger.assign(12, vec![assignment("gpu2")]), reserved);
+
+    ledger.end_host_use("gpu2").unwrap();
+    assert!(!ledger.is_host_ready("gpu2"));
+    ledger.assign(12, vec![assignment("gpu2")]).unwrap();
+    assert_eq!(ledger.owner("gpu2"), Some(12));
+}
+
+#[test]
+fn idle_reservation_awaits_the_adapter_and_never_asks_for_a_stop() {
+    let mut ledger = ledger();
+    let start = Instant::now();
+    let id = ledger.reserve_idle_for_host("gpu2").unwrap();
+
+    // Having had no owner is not evidence of quiescence, however long it lasts.
+    for now in [start, start + Duration::from_secs(3600)] {
+        assert_eq!(
+            ledger.poll_host_demand("gpu2", now),
+            Ok(PreemptionAction::AwaitQuiescence)
+        );
+        assert!(!ledger.is_host_ready("gpu2"));
+    }
+
+    ledger.confirm_idle_quiesced("gpu2", id).unwrap();
+    assert_eq!(
+        ledger.poll_host_demand("gpu2", start),
+        Ok(PreemptionAction::HostReady)
+    );
+}
+
+#[test]
+fn idle_reservation_requires_a_known_device_that_no_vm_holds() {
+    let mut ledger = ledger();
+
+    assert_eq!(
+        ledger.reserve_idle_for_host("missing"),
+        Err(PreemptionError::UnknownDevice("missing".into()))
+    );
+    assert_eq!(
+        ledger.reserve_idle_for_host("gpu0"),
+        Err(PreemptionError::DeviceAssigned {
+            device_id: "gpu0".into(),
+            vm_id: VM,
+        })
+    );
+    // The refusal left the owner's device free of any demand.
+    assert_eq!(
+        ledger.poll_host_demand("gpu0", Instant::now()),
+        Err(PreemptionError::NoActiveDemand("gpu0".into()))
+    );
+}
+
+#[test]
+fn idle_reservation_and_preemption_never_replace_each_other() {
+    let mut ledger = ledger();
+    let start = Instant::now();
+    let preemption = demand(&mut ledger, "gpu0", start);
+    ledger.release(VM).unwrap();
+    let id = ledger.reserve_idle_for_host("gpu2").unwrap();
+
+    assert_eq!(
+        ledger.reserve_idle_for_host("gpu0"),
+        Err(PreemptionError::AlreadyDemanded("gpu0".into()))
+    );
+    assert_eq!(
+        ledger.demand_for_host("gpu2", Duration::ZERO, start),
+        Err(PreemptionError::AlreadyDemanded("gpu2".into()))
+    );
+
+    ledger.confirm_quiesced("gpu0", VM, preemption.id).unwrap();
+    ledger.confirm_idle_quiesced("gpu2", id).unwrap();
+}
+
+#[test]
+fn repeated_idle_reservation_keeps_its_identity_and_progress() {
+    let mut ledger = ledger();
+    let id = ledger.reserve_idle_for_host("gpu2").unwrap();
+    assert_eq!(ledger.reserve_idle_for_host("gpu2"), Ok(id));
+
+    ledger.confirm_idle_quiesced("gpu2", id).unwrap();
+    assert_eq!(ledger.reserve_idle_for_host("gpu2"), Ok(id));
+    assert!(ledger.is_host_ready("gpu2"));
+}
+
+#[test]
+fn idle_confirmation_must_match_the_current_reservation() {
+    let mut ledger = ledger();
+    let stale = ledger.reserve_idle_for_host("gpu2").unwrap();
+    ledger.confirm_idle_quiesced("gpu2", stale).unwrap();
+    ledger.end_host_use("gpu2").unwrap();
+    assert_eq!(
+        ledger.confirm_idle_quiesced("gpu2", stale),
+        Err(PreemptionError::NoActiveDemand("gpu2".into()))
+    );
+    let current = ledger.reserve_idle_for_host("gpu2").unwrap();
+    let preemption = demand(&mut ledger, "gpu0", Instant::now());
+    let mismatch = |device_id: &str| Err(PreemptionError::ConfirmationMismatch(device_id.into()));
+
+    assert_eq!(
+        ledger.confirm_idle_quiesced("gpu2", stale),
+        mismatch("gpu2")
+    );
+    // A confirmation about a VM says nothing about an idle device, and the reverse.
+    assert_eq!(
+        ledger.confirm_quiesced("gpu2", VM, current),
+        mismatch("gpu2")
+    );
+    assert_eq!(
+        ledger.confirm_idle_quiesced("gpu0", preemption.id),
+        mismatch("gpu0")
+    );
+    assert!(!ledger.is_host_ready("gpu2"));
+    assert!(!ledger.is_host_ready("gpu0"));
+}
+
+/// An adapter may already be preparing the device, so only its confirmation and the
+/// end of host use free it.
+#[test]
+fn idle_reservation_has_no_checkpoint_window_to_cancel_or_report() {
+    let mut ledger = ledger();
+    let now = Instant::now();
+    let id = ledger.reserve_idle_for_host("gpu2").unwrap();
+
+    assert_eq!(
+        ledger.cancel_host_demand("gpu2", now),
+        Err(PreemptionError::CancellationClosed("gpu2".into()))
+    );
+    assert_eq!(
+        ledger.report_checkpoint("gpu2", VM, id, CheckpointOutcome::Saved, now),
+        Err(PreemptionError::ConfirmationMismatch("gpu2".into()))
+    );
+    assert_eq!(ledger.checkpoint_outcome("gpu2"), None);
+}
+
+/// Third party in the takeover tests: owns nothing until it takes over from the host.
+const DESKTOP_VM: u64 = 12;
+
+/// Holds `gpu0`, preempted from `VM` and released by it, and the idle `gpu2` for the
+/// host. Only `gpu0` is confirmed as host-ready.
+fn hold_gpu0_ready_and_gpu2_unconfirmed(
+    ledger: &mut DeviceAssignmentLedger,
+) -> (HostDemandId, HostDemandId) {
+    let gpu0 = demand(ledger, "gpu0", Instant::now()).id;
+    ledger.confirm_quiesced("gpu0", VM, gpu0).unwrap();
+    ledger.release(VM).unwrap();
+    let gpu2 = ledger.reserve_idle_for_host("gpu2").unwrap();
+    (gpu0, gpu2)
+}
+
+#[test]
+fn takeover_moves_every_confirmed_device_from_the_host_to_the_vm() {
+    let mut ledger = ledger();
+    let (gpu0, gpu2) = hold_gpu0_ready_and_gpu2_unconfirmed(&mut ledger);
+    ledger.confirm_idle_quiesced("gpu2", gpu2).unwrap();
+    let requested = vec![assignment("gpu0"), assignment("gpu2")];
+
+    ledger
+        .assign_from_host(DESKTOP_VM, requested.clone(), &[gpu0, gpu2])
+        .unwrap();
+
+    assert_eq!(
+        ledger.assignments_for(DESKTOP_VM),
+        Some(requested.as_slice())
+    );
+    for device_id in ["gpu0", "gpu2"] {
+        assert_eq!(ledger.owner(device_id), Some(DESKTOP_VM));
+        assert_eq!(
+            ledger.poll_host_demand(device_id, Instant::now()),
+            Err(PreemptionError::NoActiveDemand(device_id.into()))
+        );
+    }
+}
+
+#[test]
+fn takeover_with_an_unconfirmed_device_leaves_every_hold_unchanged() {
+    for order in [["gpu0", "gpu2"], ["gpu2", "gpu0"]] {
+        let mut ledger = ledger();
+        let (gpu0, gpu2) = hold_gpu0_ready_and_gpu2_unconfirmed(&mut ledger);
+        let requested = order.map(assignment).to_vec();
+
+        assert_eq!(
+            ledger.assign_from_host(DESKTOP_VM, requested.clone(), &[gpu0, gpu2]),
+            Err(DeviceAssignmentError::ReservedForHost("gpu2".into()))
+        );
+
+        assert_eq!(ledger.assignments_for(DESKTOP_VM), None);
+        assert_eq!(ledger.owner("gpu0"), None);
+        assert_eq!(ledger.owner("gpu2"), None);
+        assert!(ledger.is_host_ready("gpu0"));
+        assert_eq!(
+            ledger.poll_host_demand("gpu2", Instant::now()),
+            Ok(PreemptionAction::AwaitQuiescence)
+        );
+        // The original identities still name both holds.
+        ledger.confirm_idle_quiesced("gpu2", gpu2).unwrap();
+        ledger
+            .assign_from_host(DESKTOP_VM, requested, &[gpu0, gpu2])
+            .unwrap();
+    }
+}
+
+#[test]
+fn takeover_with_a_faulted_device_leaves_every_hold_unchanged() {
+    for order in [["gpu0", "gpu2"], ["gpu2", "gpu0"]] {
+        let mut ledger = ledger();
+        let (gpu0, gpu2) = hold_gpu0_ready_and_gpu2_unconfirmed(&mut ledger);
+        ledger.confirm_idle_quiesced("gpu2", gpu2).unwrap();
+        ledger.set_health("gpu2", DeviceHealth::Faulted).unwrap();
+        let requested = order.map(assignment).to_vec();
+
+        assert_eq!(
+            ledger.assign_from_host(DESKTOP_VM, requested.clone(), &[gpu0, gpu2]),
+            Err(DeviceAssignmentError::DeviceNotReady {
+                device_id: "gpu2".into(),
+                health: DeviceHealth::Faulted,
+            })
+        );
+
+        assert_eq!(ledger.assignments_for(DESKTOP_VM), None);
+        for device_id in ["gpu0", "gpu2"] {
+            assert_eq!(ledger.owner(device_id), None);
+            assert!(ledger.is_host_ready(device_id));
+        }
+        // The original identities still name both holds.
+        ledger.set_health("gpu2", DeviceHealth::Ready).unwrap();
+        ledger
+            .assign_from_host(DESKTOP_VM, requested, &[gpu0, gpu2])
+            .unwrap();
+    }
+}
+
+#[test]
+fn takeover_with_an_ended_demand_cannot_consume_a_newer_hold() {
+    let mut ledger = ledger();
+    let ended = ledger.reserve_idle_for_host("gpu2").unwrap();
+    ledger.confirm_idle_quiesced("gpu2", ended).unwrap();
+    ledger.end_host_use("gpu2").unwrap();
+    let current = ledger.reserve_idle_for_host("gpu2").unwrap();
+    ledger.confirm_idle_quiesced("gpu2", current).unwrap();
+
+    assert_eq!(
+        ledger.assign_from_host(DESKTOP_VM, vec![assignment("gpu2")], &[ended]),
+        Err(DeviceAssignmentError::ReservedForHost("gpu2".into()))
+    );
+    assert_eq!(ledger.owner("gpu2"), None);
+    assert!(ledger.is_host_ready("gpu2"));
+
+    ledger
+        .assign_from_host(DESKTOP_VM, vec![assignment("gpu2")], &[current])
+        .unwrap();
+}
+
+#[test]
+fn takeover_with_a_cancelled_demand_cannot_consume_a_newer_hold() {
+    let mut ledger = ledger();
+    let now = Instant::now();
+    let cancelled = demand(&mut ledger, "gpu0", now).id;
+    ledger.cancel_host_demand("gpu0", now).unwrap();
+    let current = demand(&mut ledger, "gpu0", now).id;
+    ledger.confirm_quiesced("gpu0", VM, current).unwrap();
+    ledger.release(VM).unwrap();
+
+    assert_eq!(
+        ledger.assign_from_host(DESKTOP_VM, vec![assignment("gpu0")], &[cancelled]),
+        Err(DeviceAssignmentError::ReservedForHost("gpu0".into()))
+    );
+    assert_eq!(ledger.owner("gpu0"), None);
+    assert!(ledger.is_host_ready("gpu0"));
+
+    ledger
+        .assign_from_host(DESKTOP_VM, vec![assignment("gpu0")], &[current])
+        .unwrap();
+}
+
+#[test]
+fn takeover_requires_the_previous_vm_to_release_first() {
+    let mut ledger = ledger();
+    let id = demand(&mut ledger, "gpu0", Instant::now()).id;
+    ledger.confirm_quiesced("gpu0", VM, id).unwrap();
+
+    assert_eq!(
+        ledger.assign_from_host(DESKTOP_VM, vec![assignment("gpu0")], &[id]),
+        Err(DeviceAssignmentError::AlreadyAssigned {
+            device_id: "gpu0".into(),
+            vm_id: VM,
+        })
+    );
+    assert_eq!(ledger.owner("gpu0"), Some(VM));
+    assert_eq!(ledger.assignments_for(DESKTOP_VM), None);
+    assert!(ledger.is_host_ready("gpu0"));
+
+    ledger.release(VM).unwrap();
+    ledger
+        .assign_from_host(DESKTOP_VM, vec![assignment("gpu0")], &[id])
+        .unwrap();
+    assert_eq!(ledger.owner("gpu0"), Some(DESKTOP_VM));
 }

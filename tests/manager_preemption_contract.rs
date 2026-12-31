@@ -11,8 +11,8 @@ use std::{
 use fole::{
     capabilities::IsolationProfile,
     device::{
-        DeviceAssignment, DeviceAssignmentError, DeviceAssignmentLedger, DeviceDescriptor,
-        DeviceHealth, HostDemand, PreemptionAction, PreemptionError,
+        CheckpointOutcome, DeviceAssignment, DeviceAssignmentError, DeviceAssignmentLedger,
+        DeviceDescriptor, DeviceHealth, HostDemand, PreemptionAction, PreemptionError,
     },
     device_policy::DeviceProfile,
     lifecycle::VmState,
@@ -1100,4 +1100,234 @@ fn each_demand_on_one_vm_keeps_its_own_deadline_and_shares_the_stop() {
     }
 
     assert_eq!(manager.backend().immediate_stops, 1);
+}
+
+fn report(ledger: &SharedLedger, demand: HostDemand, outcome: CheckpointOutcome, now: Instant) {
+    ledger
+        .lock()
+        .unwrap()
+        .report_checkpoint("gpu0", demand.vm_id, demand.id, outcome, now)
+        .unwrap();
+}
+
+#[test]
+fn checkpoint_report_stops_the_vm_without_waiting_for_the_deadline() {
+    for outcome in [CheckpointOutcome::Saved, CheckpointOutcome::Refused] {
+        let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+        manager.start(OTHER_VM).unwrap();
+        let demand = demand_with_grace(&ledger, "gpu0", Duration::from_secs(5));
+        let early = demand.deadline - Duration::from_secs(4);
+        report(&ledger, demand, outcome, early);
+        assert_vm_untouched(&manager, VM);
+
+        assert_eq!(
+            manager.enforce_host_demand("gpu0", early),
+            Ok(PreemptionAction::AwaitQuiescence)
+        );
+
+        assert_eq!(manager.backend().immediate_stops, 1);
+        assert_eq!(manager.backend().active, BTreeSet::from([OTHER_VM]));
+        assert_eq!(manager.state(VM), Some(VmState::Stopped));
+        assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+    }
+}
+
+#[test]
+fn failed_stop_after_a_checkpoint_report_is_retried_before_the_deadline() {
+    let (mut manager, ledger) = running_manager(
+        Backend {
+            fail_stop: true,
+            ..Backend::default()
+        },
+        &Store::default(),
+    );
+    let demand = demand_with_grace(&ledger, "gpu0", Duration::from_secs(5));
+    let early = demand.deadline - Duration::from_secs(4);
+    report(&ledger, demand, CheckpointOutcome::Saved, early);
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", early),
+        Err(HypervisorError::Backend("injected stop failure".into()))
+    );
+    assert_eq!(manager.state(VM), Some(VmState::Stopping));
+    assert_eq!(
+        manager.release_devices(VM),
+        Err(HypervisorError::DeviceBusy {
+            vm_id: VM,
+            state: VmState::Stopping
+        })
+    );
+    assert_eq!(ledger.lock().unwrap().owner("gpu0"), Some(VM));
+
+    manager.backend_mut().fail_stop = false;
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", early),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+}
+
+/// The whole sequence for an owner who needs the display GPU: with and without an
+/// answer from the job, no other VM can take the device until host use ends.
+#[test]
+fn preempted_device_stays_with_the_host_from_demand_until_host_use_ends() {
+    for answer in [
+        Some(CheckpointOutcome::Saved),
+        Some(CheckpointOutcome::Refused),
+        None,
+    ] {
+        let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+        let demand = demand_with_grace(&ledger, "gpu0", Duration::from_secs(5));
+        let now = match answer {
+            Some(outcome) => {
+                let early = demand.deadline - Duration::from_secs(4);
+                report(&ledger, demand, outcome, early);
+                early
+            }
+            None => demand.deadline,
+        };
+        let claim = || {
+            ledger
+                .lock()
+                .unwrap()
+                .assign(OTHER_VM, vec![assignment("gpu0")])
+        };
+
+        manager.enforce_host_demand("gpu0", now).unwrap();
+        assert_eq!(ledger.lock().unwrap().checkpoint_outcome("gpu0"), answer);
+        manager.release_devices(VM).unwrap();
+        assert_eq!(ledger.lock().unwrap().owner("gpu0"), None);
+        assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+        let blocked = Err(DeviceAssignmentError::ReservedForHost("gpu0".into()));
+        assert_eq!(claim(), blocked);
+
+        ledger
+            .lock()
+            .unwrap()
+            .confirm_quiesced("gpu0", VM, demand.id)
+            .unwrap();
+        assert_eq!(
+            manager.enforce_host_demand("gpu0", now),
+            Ok(PreemptionAction::HostReady)
+        );
+        assert_eq!(claim(), blocked);
+
+        ledger.lock().unwrap().end_host_use("gpu0").unwrap();
+        assert_eq!(claim(), Ok(()));
+    }
+}
+
+/// `gpu0` and `gpu1` are Ready, and no VM owns them.
+fn idle_ledger() -> SharedLedger {
+    let ledger = owned_ledger();
+    ledger.lock().unwrap().release(VM).unwrap();
+    ledger
+}
+
+#[test]
+fn vm_can_neither_reserve_nor_start_with_an_idle_device_held_for_the_host() {
+    let ledger = idle_ledger();
+    let mut manager = manager(Backend::default());
+    manager.set_device_ledger(Arc::clone(&ledger)).unwrap();
+    let id = ledger
+        .lock()
+        .unwrap()
+        .reserve_idle_for_host("gpu1")
+        .unwrap();
+    let blocked = Err(HypervisorError::DeviceAssignment(
+        DeviceAssignmentError::ReservedForHost("gpu1".into()),
+    ));
+
+    assert_eq!(manager.reserve_devices(VM), blocked);
+    // The refusal is atomic: the free device was not claimed either.
+    assert_eq!(ledger.lock().unwrap().owner("gpu0"), None);
+    assert!(manager.start(VM).is_err());
+    assert_eq!(
+        manager.enforce_host_demand("gpu1", Instant::now()),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+    ledger
+        .lock()
+        .unwrap()
+        .confirm_idle_quiesced("gpu1", id)
+        .unwrap();
+    assert_eq!(manager.reserve_devices(VM), blocked);
+    assert_eq!(manager.backend().starts, 0);
+    assert_eq!(manager.backend().immediate_stops, 0);
+
+    ledger.lock().unwrap().end_host_use("gpu1").unwrap();
+    manager.reserve_devices(VM).unwrap();
+    manager.start(VM).unwrap();
+    assert_eq!(manager.state(VM), Some(VmState::Running));
+}
+
+/// Recovery can discover that a device reserved as idle is in use by a live VM.
+#[test]
+fn recovered_vm_on_an_idle_reserved_device_blocks_confirmation_until_released() {
+    let ledger = idle_ledger();
+    let id = ledger
+        .lock()
+        .unwrap()
+        .reserve_idle_for_host("gpu0")
+        .unwrap();
+    let store = persisted(VmState::Running, vec![assignment("gpu0")]);
+    let mut manager = recover(
+        Backend {
+            fail_stop: true,
+            ..live_backend()
+        },
+        &store,
+        &ledger,
+    );
+    let confirm = || ledger.lock().unwrap().confirm_idle_quiesced("gpu0", id);
+    let in_use = Err(PreemptionError::DeviceAssigned {
+        device_id: "gpu0".into(),
+        vm_id: VM,
+    });
+
+    assert_eq!(manager.state(VM), Some(VmState::Stopping));
+    assert_eq!(confirm(), in_use);
+    // Enforcement retries the stop, as it does for a preempted VM.
+    assert!(matches!(
+        manager.enforce_host_demand("gpu0", Instant::now()),
+        Err(HypervisorError::Backend(_))
+    ));
+    manager.backend_mut().fail_stop = false;
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", Instant::now()),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+    assert!(manager.backend().active.is_empty());
+
+    assert_eq!(confirm(), in_use);
+    manager.release_devices(VM).unwrap();
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+    assert_eq!(confirm(), Ok(()));
+}
+
+/// The ledger owner may belong to another manager, which has to stop it.
+#[test]
+fn enforcing_an_idle_reservation_reports_an_owner_this_manager_does_not_know() {
+    let ledger = idle_ledger();
+    ledger
+        .lock()
+        .unwrap()
+        .reserve_idle_for_host("gpu0")
+        .unwrap();
+    let store = persisted(VmState::Running, vec![assignment("gpu0")]);
+    let _holder = recover(
+        Backend {
+            fail_stop: true,
+            ..live_backend()
+        },
+        &store,
+        &ledger,
+    );
+    let mut other = HypervisorManager::new(Backend::default(), ResourceLedger::new(CAPACITY));
+    other.set_device_ledger(Arc::clone(&ledger)).unwrap();
+
+    assert_eq!(
+        other.enforce_host_demand("gpu0", Instant::now()),
+        Err(HypervisorError::UnknownVm { vm_id: VM })
+    );
 }
