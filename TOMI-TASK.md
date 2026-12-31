@@ -1336,3 +1336,198 @@ failed on assertions. GREEN: all 484 tests pass with `FOLE_QEMU_BINARY` set.
 Limits: `display` and `plan_vfio_display_group` were never committed, so their replacement
 breaks no released API. The inventory and peers were synthetic. No physical GPU, monitor,
 or input device was used.
+
+## Taking over preempted devices for a desktop VM (2026-12-31)
+
+Contract: `HypervisorManager::reserve_devices_from_host` ends the host use of the listed,
+confirmed demands and claims a stopped VM's whole device set in one step under the ledger
+lock. An unlisted, stale, or unconfirmed demand, or any device that cannot be claimed,
+refuses the whole set and keeps every demand.
+
+Files: `src/device.rs`, `src/manager.rs`, `tests/desktop_ownership_contract.rs`,
+`tests/qemu_desktop_passthrough_contract.rs`, `README.md`, `docs/architecture.md`, `.aicp`,
+and this record.
+
+RED: against a stub that ignored the demands, seven of eight new tests failed on
+assertions. The eighth guards the existing refusal for a VM that is not stopped. GREEN:
+all eight pass after implementation, and so does the full suite.
+
+Limits: the adapter's confirmation and the end of host use are trusted. QEMU inputs stay
+outside the ledger. `QemuBackend` cannot move a configured VFIO function to another VM.
+The QEMU test used a stand-in process. No physical GPU, reset, display, or input was used.
+Not committed.
+
+## Graceful stop of a suspended guest (2026-12-31)
+
+Contract: `HypervisorManager::stop` with QEMU wakes a suspended guest before each ACPI
+powerdown request and sends at most three requests within
+`QemuBackend::with_shutdown_timeout`, then QMP `quit`. Unanswered repeats do not extend
+that period. A guest that already exited is confirmed as stopped without any request.
+
+Files: `src/qemu/qmp.rs`, `src/qemu/backend.rs`, `tests/qemu_backend_contract.rs`,
+`tests/qemu_desktop_passthrough_contract.rs`, `README.md`, `docs/architecture.md`,
+`.aicp`, and this record.
+
+RED: the current tests were run in a scratch copy with `qmp.rs` and `backend.rs` from
+commit b7dd057. Seven of 14 selected scripted tests failed on assertions, including the
+one through `HypervisorManager`, and the real QEMU guest in S3 ended by `quit` instead of
+its own shutdown. The two manager tests were added after the implementation. The one for
+an already stopped guest passes on both versions, because it guards existing behavior.
+GREEN: all 503 tests pass, both without QEMU variables and with `FOLE_QEMU_BINARY` set.
+
+Limits: the first request can take six more seconds if QMP does not answer, and `quit`
+up to seven. Without evdev inputs, a failed first request returns an error and leaves the
+process running. The S3 guest was a boot sector under TCG, not a full operating system.
+Not committed.
+
+## Recovery stops keep desktop devices owned (2026-12-31)
+
+Contract: after a manager failure, the rebuilt ledger can lack devices of a desktop VM
+that is still live. Before any recovery stop, the manager records the VM as the owner of
+its configured devices that have none. No other manager on the ledger can claim them until
+the VM has exited and `release_devices` was called, even if the stop fails or an adapter
+confirms a demand too early.
+
+Files: `src/device.rs`, `src/manager.rs`, `tests/desktop_ownership_contract.rs`,
+`README.md`, `docs/architecture.md`, `.aicp`, and this record.
+
+RED: a second manager reserved `input-mouse` while the desktop was live and `Stopping`.
+Two tests failed on assertions before the fix. The third was added with the fix and
+failed with the repair disabled. GREEN: all three pass with both recovery constructors, and all 506
+tests pass, both without QEMU variables and with `FOLE_QEMU_BINARY` set.
+
+Limits: a recovery that returns an error, for example because `with_store_and_device_ledger`
+met unknown liveness, leaves missing entries missing. `release_devices` without a host
+demand frees a device after the exit alone, without evidence that the host got it back.
+The backend was a fake. Not committed.
+
+## Recovery reserves configured desktop devices before liveness checks
+
+Contract: `with_store_and_device_ledger` restores ownership for every persisted
+VM's devices that are present in the rebuilt inventory and unowned before returning from a backend liveness error or starting a recovery stop. If backend liveness or shutdown fails, another manager
+sharing the ledger cannot take those device IDs. Existing owners are left alone.
+
+Files: `src/manager.rs`, `tests/desktop_ownership_contract.rs`,
+`docs/architecture.md`, `.aicp`. A focused regression test failed first because a
+second manager successfully reserved the desktop's GPU after recovery's liveness
+check returned an error. After ownership was retained before returning the liveness error, the
+same test passed and confirmed the claimant was refused for all desktop resources.
+
+Limits: the ledger is still consumer-supplied and in-memory. A resource omitted
+from the rebuilt inventory cannot be discovered here. This does not verify driver
+rebinding, reset, DMA isolation or physical GPU behavior.
+
+Follow-up (2026-12-31): the liveness error retained only the devices of the VM whose check
+failed. Devices of later persisted VMs stayed claimable although those VMs were never
+checked. Recovery now also retains them for each later VM not persisted as `Stopped`. This
+does not claim that such a VM is live. The two-VM regression test failed first because the
+second VM's device had no owner.
+
+Second follow-up (2026-12-31): a resource reservation or state write failure also ended
+recovery with device owners missing, and later devices were claimable while earlier VMs
+were being recovered. Both recovery constructors now retain unowned devices for every VM
+not persisted as `Stopped` once, before the first liveness check. Every later error keeps
+them. As before, a live VM whose entries were missing is stopped, and a successful
+recovery adds no owner for a VM that exited. With a poisoned ledger, a liveness error is
+now returned as `Backend` instead of `DeviceLedgerPoisoned`.
+
+RED: three new tests failed on missing owners. A fourth guards the unchanged result for
+exited VMs and passed before and after.
+
+Limits: a snapshot that cannot be loaded or validated names no trustworthy VMs, so nothing
+is retained. After a failed recovery, a retry with the same ledger finds the retained
+owners and can keep such a VM running. Retention is not evidence of liveness or
+quiescence. The backend was a fake. Not committed.
+
+## Checkpoint answers end the grace early (2026-12-31)
+
+Contract: a job that has saved its work, or refuses to, no longer holds a demanded device
+until the deadline. `report_checkpoint` accepts one `Saved` or `Refused` answer for the
+current demand, strictly before its deadline of at most five seconds. The stop is then due
+at the next `enforce_host_demand`. Without an answer it is due at the deadline, as before.
+An answer never makes the host ready, changes ownership, or extends the deadline.
+
+Files: `src/device.rs`, `src/manager.rs` (documentation only),
+`tests/device_preemption_contract.rs`, `tests/manager_preemption_contract.rs`,
+`README.md`, `docs/architecture.md`, `.aicp`, and this record.
+
+RED: against an inert stub, eight of nine new tests failed on assertions. The ninth guards
+existing invariants and passed.
+
+Limits: Fole does not detect a game, contact the job, or run a timer. The five seconds
+bound the checkpoint, not the backend stop or the adapter's work after it. The host cannot
+demand a device that no VM owns; the next section adds a reservation for that case. The
+backend was a fake and no GPU was used. Not committed.
+
+## Idle devices can be held for the owner (2026-12-31)
+
+Contract: `reserve_idle_for_host` holds a device that no VM owns, so no VM can claim it
+while the owner needs it. The host is ready only after `confirm_idle_quiesced`. Only then
+can `end_host_use` free the device or `reserve_devices_from_host` hand it to the desktop
+VM. Preemption of guest-owned devices is unchanged.
+
+Files: `src/device.rs`, `src/manager.rs`, `tests/device_preemption_contract.rs`,
+`tests/manager_preemption_contract.rs`, `tests/desktop_ownership_contract.rs`,
+`README.md`, `docs/architecture.md`, `.aicp`, and this record.
+
+RED: against an inert stub, all eleven new tests failed, because a VM could claim the idle
+device and the ledger held no reservation. GREEN: all eleven pass.
+
+Limits: Fole does not detect that the owner needs a device. The hold is in memory and has
+no expiry or cancellation, so a device whose adapter never confirms stays blocked. The
+backend was a fake and no GPU was used. Not committed.
+
+## Device broker for separate processes (2026-12-31)
+
+Contract: one broker owns device assignments for launchers in separate processes. Peers are
+identified by `SO_PEERCRED`. A VM's devices are freed only by a release with its lease key
+and the broker's own evidence of its exit.
+
+Files: `src/broker.rs`, `src/broker/`, `src/lib.rs`, `src/device.rs` (`validate_id` is now
+crate-visible), `Cargo.toml`, `Cargo.lock`, `tests/broker_contract.rs`,
+`tests/broker_process_contract.rs`, `README.md`, `docs/architecture.md`, `.aicp`, and this record.
+
+Dependency: `nix` (MIT), Linux only. `UnixStream::peer_cred` is unstable and the crate forbids
+unsafe code. `rustix` was rejected: its `UCred` cannot represent the PID 0 that the kernel
+reports for a peer in an unrelated PID namespace.
+
+RED: against an inert stub, 30 contract tests failed. The connection limit test and the reply
+codec unit test were added with or after their implementation, so no RED was observed for them.
+
+Limits: no manager calls the broker, Fole ships no `VmMonitor`, and Urupema OS is unchanged. A
+socket peer with a really different UID was not tested, because `newuidmap` is blocked here.
+See "Device broker for separate processes" in `docs/architecture.md`. Not committed.
+
+## Exit evidence from systemd cgroups (2026-12-31)
+
+Contract: `CgroupVmMonitor` reports `Exited` only after it read a unit's cgroup and every
+process in it and none runs the configured QEMU binary. Anything uncertain is `Unknown`. This
+replaces the limit above that Fole ships no `VmMonitor`. No service is wired to it.
+
+Files: `src/broker/cgroup_monitor.rs`, `src/broker.rs`, `README.md`, `docs/architecture.md`,
+`.aicp`, and this record.
+
+RED: against stubs that always answer `Exited` or always `Unknown`, each test that ran failed
+with at least one of them. The four race tests were first run with the implementation, because
+they block without one; removing the second listing or the opened directories makes three of
+them fail.
+
+Limits: `Exited` is also the answer before QEMU first starts. A stopped unit has no cgroup and
+is `Unknown`. The real-cgroup test used a copy of `sleep` in a user scope, not QEMU or a system
+service. See "Exit evidence from systemd units" in `docs/architecture.md`. Not committed.
+
+## Lease rotation for new launch attempts (2026-12-31)
+
+Contract: a launcher that restarts before QEMU runs reserves with a fresh key and gets a new
+generation, so a delayed `abandon` of the earlier attempt cannot free its devices. Retries with
+one key keep the generation. A running VM's lease is returned for adoption, and uncertainty is
+refused. `lease` shows only the lease of a running VM.
+
+Files: `src/broker.rs`, `src/broker/protocol.rs`, `tests/broker_contract.rs`,
+`tests/broker_process_contract.rs`, `README.md`, `docs/architecture.md`, `.aicp`, and this record.
+The wire and state formats are unchanged.
+
+RED: six new contract tests and the updated process test failed against the earlier broker.
+
+Limits: two launchers of one VM that overlap before QEMU is visible can replace each other's
+lease. See "Limits" in `docs/architecture.md`. Not committed.

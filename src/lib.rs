@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod authorization;
+#[cfg(target_os = "linux")]
+pub mod broker;
 pub mod capabilities;
 pub mod device;
 pub mod device_policy;

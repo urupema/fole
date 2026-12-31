@@ -345,8 +345,11 @@ that delay:
 
 - **Access to the manager.** Reconciliation needs `&mut HypervisorManager`, and
   so do `start` and `stop`. With QEMU, a start can hold it for five seconds or
-  more, and a graceful stop for the shutdown timeout (30 seconds by default)
-  plus up to about five seconds. A due check waits for that call to return.
+  more. A graceful stop of an owned process can hold it for the shutdown timeout
+  (30 seconds by default) plus about 13 seconds if QMP stops answering: six for the
+  first powerdown request, two for the response to `quit`, and five for the exit.
+  With evdev inputs, the final kill can add three. A due check waits for that call
+  to return.
 - **Threads.** `HypervisorManager` is not `Send`, because `ManagerStore` has no
   `Send` bound. `CredentialInvalidator` has none either. A library thread would
   need new public bounds and would impose a locking model on every consumer.
@@ -653,10 +656,14 @@ to the builder together with the VM's other bindings.
 - A successful start does not show that QEMU grabbed the devices. A failed start
   reports the beginning of QEMU's standard error, for example that it could not open a
   device. Messages after a successful start are lost.
-- `stop` of a VM with inputs does not give up while an owned process still holds them. A
-  failed powerdown request is followed by the usual grace period and QMP `quit`, and
-  then the process is killed. For a VM without inputs, `stop` returns an error instead.
-  A reattached process cannot be killed, so its inputs stay grabbed if it ignores QMP.
+- `stop` of a VM with inputs does not give up while an owned process still holds them. Each
+  ACPI powerdown request checks QMP status and wakes a suspended guest first, then sends
+  `system_powerdown`. The request repeats at one-third intervals during the grace period,
+  and an unanswered repeat does not extend that period. A failed request is followed by the rest of the grace period, QMP `quit`, and then a
+  process kill. For a VM without inputs, a failed first request or an unconfirmed quit
+  returns an error instead, and the process stays owned for a retry. If the first request
+  fails because QMP closed, `stop` first waits up to one second for the exit. A
+  reattached process cannot be killed, so its inputs stay grabbed if it ignores QMP.
 
 `tests/qemu_evdev_input_contract.rs` covers the arguments and refused backend settings.
 `tests/qemu_backend_contract.rs` covers refusal while running.
@@ -756,17 +763,47 @@ a guest owns:
    original identity and deadline, so it cannot extend the window.
 2. `poll_host_demand` reports that the guest may still checkpoint. At or after
    the deadline it returns `StopGuest` once, then `AwaitQuiescence`.
-3. `cancel_host_demand` works only strictly before the deadline. It is refused
+   `report_checkpoint` makes that stop due earlier. It accepts the guest's first
+   answer, `Saved` or `Refused`, strictly before the deadline and only for the current
+   device, VM, and demand. Fole cannot verify the answer, which can only shorten
+   the guest's own grace: it never makes the host ready or changes ownership.
+   `checkpoint_outcome` returns it until the demand ends. `None` once the stop is
+   due means that no answer arrived in time.
+3. `cancel_host_demand` works only strictly before the deadline and before an
+   accepted answer. It is refused
    once the stop is due, even if no poll has observed the deadline yet.
 4. `confirm_quiesced` must name the device, the VM, and the demand identity. Only
    a matching confirmation makes the host ready. Elapsed time, a stop request, and
    ledger release never do. An adapter may confirm early and avoid the stop.
 5. `end_host_use` lifts the reservation. Until then the device cannot be
-   assigned, even if its previous owner released it.
+   assigned, even if its previous owner released it, except through
+   `HypervisorManager::reserve_devices_from_host` or
+   `DeviceAssignmentLedger::assign_from_host`, described below.
+
+`demand_for_host` refuses a device that no VM owns with `DeviceNotAssigned`.
+`reserve_idle_for_host` holds such a device for the host instead, so that no VM can
+claim it while the owner needs it:
+
+- It returns a demand identity and blocks assignment and starts at once. There is no
+  guest, so there is no checkpoint, deadline, or stop, and `poll_host_demand` returns
+  `AwaitQuiescence`. Repeating the call returns the same identity.
+- Having no owner is not evidence of quiescence. Only `confirm_idle_quiesced`, with the
+  device and the current identity, makes the host ready.
+- `end_host_use`, `reserve_devices_from_host`, or `assign_from_host` ends it, and only after that
+  confirmation. It does not expire and cannot be cancelled, because an adapter may
+  already be preparing the device. Without a confirmation the device stays blocked.
+- An owned device is refused with `DeviceAssigned`, and one that is already held by the
+  other kind of demand with `AlreadyDemanded`. To hold a device in either case, choose
+  between the two calls under one ledger lock.
+- Recovery can still record a live VM as the owner of a held device. Confirmation is
+  then refused with `DeviceAssigned`, and `enforce_host_demand` stops that VM without a
+  checkpoint period. A confirmation given before recovery is not withdrawn, so after a
+  restart confirm only once recovery has finished.
 
 Each device has its own demand, and a demand for one does not change another.
 If one VM owns several demanded devices, each demand issues its own stop action,
-and stopping that VM necessarily affects all of its devices.
+and stopping that VM necessarily affects all of its devices. Report such a VM's
+checkpoint only when all of its work is saved.
 
 The ledger protocol is in-memory bookkeeping, not a hardware operation. It provides no
 GPU memory confidentiality, memory clearing, driver reset, PCI detach, guest
@@ -809,7 +846,7 @@ display session. A headless host can instead leave presentation to a separate
 client. Keyboard and pointer events then travel through that streaming session.
 No such end-to-end display/input session is implemented or tested by Fole.
 
-Consumers relay the checkpoint request, poll by the deadline, perform and retry
+Consumers relay the checkpoint request and the guest's answer, poll after an answer and by the deadline, perform and retry
 the stop (directly or through the manager, described below), and keep the host
 off the device until it is ready. The ledger has no timer, so late polling delays
 the stop. Demands do not survive a process restart,
@@ -820,7 +857,8 @@ after which consumers must treat the device state as unknown.
 device support, as before. With one, a VM that has device assignments starts only
 if every device is known, `Ready`, owned by that VM, and free of host demands. A
 demand blocks the start in every phase, including confirmed host use, until it
-is cancelled or `end_host_use` is called.
+is cancelled, `end_host_use` is called, or `reserve_devices_from_host` or
+`assign_from_host` takes the device over.
 
 - The check runs after the consumer admission policy and before resource
   reservation, saved start intent, and backend effects. The manager keeps the
@@ -835,9 +873,24 @@ is cancelled or `end_host_use` is called.
   checked because the lock is poisoned, is stopped immediately. It becomes
   `Failed`, or stays `Stopping` with its resources reserved if the stop is not
   confirmed.
-- The manager changes ledger state only in `reserve_devices`, `release_devices`, and
-  when `enforce_host_demand` polls a demand. It never confirms a device. A VM stop, a recovery stop, or QMP `DEVICE_DELETED` does not end a
+- The manager changes ledger state only in `reserve_devices`,
+  `reserve_devices_from_host`, `release_devices`, when `enforce_host_demand` polls a demand,
+  and during recovery, as described next. It never confirms a device. A VM stop, a recovery stop, or QMP `DEVICE_DELETED` does not end a
   demand or establish that a GPU is quiesced.
+- The ledger rebuilt after a manager failure can lack devices recorded for a VM. Once the
+  saved state is loaded and valid, and before any VM is checked, both recovery
+  constructors record every VM not saved as `Stopped` as owner of its configured devices
+  that are in the inventory and unowned. Another manager on the ledger cannot claim them
+  while recovery runs. This is no evidence that such a VM is live, and it grants nothing:
+  a live VM whose entries were missing is still stopped. A device the ledger gives to
+  another VM is left there.
+- If recovery fails on a liveness check, resource reservation, or state write, all those
+  entries stay, also for VMs that were not checked or had exited. A later recovery with
+  the same ledger finds these VMs as owners, so a live one can then be kept. If recovery
+  succeeds, the entries added for VMs reported as exited are removed, and those of
+  stopped VMs stay until `release_devices`. A load or validation error adds no entries,
+  because the VMs are then unknown; the consumer must keep its devices unclaimed. Devices absent from the inventory cannot be assigned to a new
+  VM through this ledger.
 - Each requested inventory device must retain the same guest device ID recorded
   in the ledger. A mismatch rejects start and makes recovery stop the live VM.
 
@@ -863,6 +916,257 @@ is cancelled or `end_host_use` is called.
   as device assignments, so ledger ownership of evdev inputs is not available with QEMU.
 - Ownership does not stop a consumer from giving desktop devices to a headless VM once
   they are released and detached. The device profile below does.
+
+##### Handing preempted devices to a VM
+
+`reserve_devices_from_host(vm_id, demands)` reserves the configured set of a stopped VM,
+including devices that the host obtained through the listed demands. Calling
+`end_host_use` for each device and then `reserve_devices` leaves a gap in which another
+manager on the same ledger can claim part of the set. This call has no such gap.
+
+For an owner who wants the GPU, display, or inputs that another VM holds:
+
+1. Demand each device and keep the demand identities.
+2. Call `enforce_host_demand` for each device until it returns `AwaitQuiescence`. For
+   QEMU inputs outside the ledger, the end of the process ends the grab.
+3. Call `release_devices` for the previous VM. If the same manager runs both VMs, also
+   detach the devices from it and attach them to the new VM. `QemuBackend` has no call
+   that moves a configured VFIO function to another VM.
+4. Have the provider adapter reset or otherwise prepare each device, and then call
+   `confirm_quiesced`.
+5. Call `reserve_devices_from_host` with the demand identities, and then `start`.
+
+| Requested device | Result |
+| --- | --- |
+| Demand listed and confirmed, previous VM released it | Claimed, demand ended |
+| No demand, free, and `Ready` | Claimed |
+| Demand not listed, or not confirmed | `ReservedForHost` |
+| Still owned by a VM | `AlreadyAssigned`, or `VmAlreadyHasDevices` for the same VM |
+| Not `Ready` | `DeviceNotReady` |
+
+- One refused device refuses the whole set, and every demand stays as it was.
+- Listing a demand states that the host stopped using that device. Fole cannot check
+  this, nor the adapter's confirmation. An unlisted or newer demand is never ended, so a
+  caller cannot end host use that it does not know about.
+- The call starts no VM and touches no hardware. It is not evidence of a GPU reset or a
+  working desktop.
+- `tests/desktop_ownership_contract.rs` covers it with a fake backend.
+  `tests/qemu_desktop_passthrough_contract.rs` covers preemption, takeover, and restart
+  with `QemuBackend` and a stand-in process, without a real QEMU or device.
+
+##### Handing devices over without a manager
+
+A device-ownership broker that shares the ledger but has no `HypervisorManager` can call
+`DeviceAssignmentLedger::assign_from_host(vm_id, devices, demands)` directly. It has the
+same all-or-nothing results as the table above. The broker names the device set itself,
+and takes on what the ledger cannot check:
+
+- Listing a `HostDemandId` asserts that the host has stopped using that device. The
+  ledger verifies only that the identity matches the current demand, that the demand was
+  confirmed, that the device is `Ready`, and that its previous VM released it.
+- VM IDs must be unique among all managers and brokers that share the ledger. The ledger
+  cannot tell two VMs with the same ID apart.
+- `DeviceAssignmentLedger::release` does not check that a VM exited, unlike the
+  manager's `release_devices`. Confirm the exit before releasing.
+- The call does not consult the VM's `DeviceProfile` or configured assignments. A manager
+  that shares the ledger still checks both when it starts the VM.
+
+`tests/device_preemption_contract.rs` covers this call. The next section describes a broker
+that uses it.
+
+##### Device broker for separate processes
+
+A `HypervisorManager` and its ledger exist in one process. If each VM is started by its own
+process, nothing in those ledgers stops two of them from using one GPU. On Linux, the
+`broker` module provides one authority for them: a single `Broker` owns the ledger, and
+`BrokerServer` offers it on a Unix socket.
+
+**Identity.** The UID comes from `SO_PEERCRED`, which the kernel records when the peer
+connects. Nothing in a message is an identity. `PeerPolicy` gives each UID its roles, and a
+UID without a role is refused, including root:
+
+| Role | Requests |
+| --- | --- |
+| `Launcher { vm_id }` | `reserve`, `release`, `abandon`, `lease`, `poll`, `checkpoint`, for that VM only |
+| `OwnerHost` | `demand`, `allow-takeover`, `end`, `status` |
+| `Adapter` | `confirm`, `status` |
+
+One VM ID belongs to one UID. `BrokerClient` checks the listener's UID in the same way
+before it sends anything. The socket has mode 0666, so access depends on the policy. The
+directories of the socket and the state must belong to the broker's user and be writable by
+nobody else. Their ancestors are not checked.
+
+**Messages.** A connection carries one request and one reply. The client sends one ASCII
+line of at most 4096 bytes and ends its side of the stream. Any other form is `malformed`
+and has no effect, as is a request that is not complete within two seconds.
+
+```text
+fole-broker/1 reserve <vm> <key> <device>=<guest device>[,...]
+fole-broker/1 release <vm> <key> <generation>
+fole-broker/1 abandon <vm> <key> <generation>
+fole-broker/1 lease <vm>
+fole-broker/1 poll <vm> <generation>
+fole-broker/1 checkpoint <vm> <device> <demand> saved|refused
+fole-broker/1 demand <device> <grace in ms, at most 5000>
+fole-broker/1 status <device>
+fole-broker/1 confirm <device> <demand>
+fole-broker/1 allow-takeover <device> <demand> <vm>
+fole-broker/1 end <device> <demand>
+```
+
+Replies are `ok done`, `ok no-lease`, `ok lease <generation> <key> <devices>`,
+`ok continue <generation>`, `ok checkpoint <generation> <device>:<demand>:<ms left>[,...]`,
+`ok stop <generation>`, `ok demand <demand> <vm>|idle`, `ok free`, `ok assigned <vm>`,
+`ok awaiting-vm <demand> <vm>`, `ok awaiting-quiescence <demand>`, `ok host-ready <demand>`,
+`ok takeover-allowed <demand> <vm>`, or `error <code>`. The codes are listed by `Refusal`.
+Only an `ok` reply permits anything. After a lost reply the outcome is unknown, and the
+client repeats the same request.
+
+The broker gives each launch attempt's lease a **generation** and each demand an identity. Both only
+increase, are saved before they are answered, and are never reused, also not after a restart.
+A message that names an old one is refused with `lease-mismatch` or `demand-mismatch`, or
+with `no-lease` if the VM has no lease.
+
+**Order of use.**
+
+1. For **each new launch attempt**, the launcher creates a fresh random `LeaseKey` and
+   reserves the whole device set. Retries within that attempt reuse the key. A restarted
+   launcher begins a new attempt, so the key need not be stored. `poll`, `release`, and
+   `abandon` must name the generation from the reply. If the VM has a lease already:
+
+   | `reserve` with | Evidence now | Result |
+   | --- | --- | --- |
+   | Same key, same set | not asked | The same lease and generation |
+   | New key, same set | `Exited` | New key and generation in one saved step. The devices and any demand on them stay |
+   | New key, same set | `Running` | The existing lease with its old key, for adoption |
+   | New key, same set | `Unknown` | `vm-may-be-running`. Nothing changes |
+   | Any key, another set | not asked | `vm-busy` |
+
+   `lease` never starts an attempt. It returns the lease only if the VM is `Running`,
+   `no-lease` if it is `Exited` or has none, and `vm-may-be-running` if it is `Unknown`.
+   `no-lease` therefore does not mean that the devices are free.
+2. It starts the VM only after `ok lease` **with the key it sent**. Another key means that the
+   VM already runs: the launcher adopts it with the key and generation from the reply. Before
+   the start it polls once, because a new attempt keeps an earlier demand: on `stop` it
+   abandons the lease instead, and on `lease-mismatch` another attempt has replaced it. It
+   polls again while the VM runs. On `checkpoint` it
+   asks the guest to save its work. On `stop` it stops the VM. `stop` is repeated until the
+   lease is given up. At each `poll`, `release`, and `abandon` the broker asks its own
+   `VmMonitor`, until it has seen the VM run under this lease. That is saved.
+3. After the VM exited, it releases the lease. If the VM was never started, it abandons the
+   lease, and thereby asserts that nothing will be started under it any more:
+
+   | Evidence now | Seen running under this lease | `release` | `abandon` |
+   | --- | --- | --- | --- |
+   | `Running` or `Unknown` | either | `vm-may-be-running` | `vm-may-be-running` |
+   | `Exited` | yes | `ok done` | `vm-was-observed` |
+   | `Exited` | no | `vm-never-observed` | `ok done` |
+
+   A VM that exited before the broker saw it is also given up with `abandon`, after the
+   launcher reaped it. Poll soon after the start to avoid this.
+4. The host demands a device in one step, whether or not a VM owns it. The adapter can
+   confirm only after the lease is gone. This is stricter than the ledger, which accepts
+   an earlier confirmation.
+5. The host ends its use with `end`, which frees the device, or with `allow-takeover`, after
+   which only the named VM can reserve it and `status` is `takeover-allowed`, no longer
+   `host-ready`. Both assert that the host has stopped using the device.
+6. A new `demand` withdraws a takeover that was not used yet. If the device was confirmed
+   already, it stays confirmed, but the demand gets a new identity, so that a late `end` or
+   `allow-takeover` of the earlier use has no effect. The host must use the identity from the
+   latest reply. Before the confirmation, a repeated demand keeps its identity.
+
+**Failure.** Requests are decided one at a time, and each change is written, synced, and
+renamed into place before its reply.
+
+| Event | Result |
+| --- | --- |
+| Peer disconnects or its process dies | Its lease or demand stays |
+| Broker restarts with `recover` | Leases stay. Demands stay under new identities with the stop due. Confirmations and takeovers are dropped and must be repeated |
+| State is missing or damaged | `recover` fails. Only `initialize` starts empty, and it refuses an existing file |
+| State cannot be saved, or the monitor panics | Every later request is `unavailable` until recovery |
+| Second broker on the same state | `AlreadyRunning`, from a file lock |
+
+**Limits.**
+
+- The broker binds only software that asks it. A process with enough privileges can still
+  open the device. `HypervisorManager` does not call the broker, so the launcher must.
+- A UID is the smallest identity. Processes of one UID, or a process that received a
+  connected descriptor from it, are not told apart. A lease key is not a secret. If all
+  launchers run as one user, any of them can act for every VM of that user.
+- In a user namespace, UIDs without a mapping appear as the overflow UID. The policy refuses
+  the default, 65534. It does not read a changed `kernel.overflowuid`.
+- Until a `VmMonitor` can prove an exit, devices stay held. A launcher that has a lease but
+  has not spawned its VM yet looks the same as one whose VM exited before it was seen. Only
+  `abandon` frees such a lease, and Fole cannot check its assertion that the VM will not be
+  started later. A late `abandon` of an earlier attempt is harmless only if the new attempt
+  used a fresh key.
+- Run one launcher per VM at a time. Two that overlap before QEMU is visible can replace each
+  other's lease, and the poll before the start narrows that window but does not close it. A
+  very late `reserve` of a dead launcher can also replace the lease. The devices stay held for
+  the VM, and the current launcher sees `lease-mismatch`; it then reserves again with its key,
+  which adopts its VM if that runs already.
+- After a launcher lost its lease, it must reserve the same device set, in the same order,
+  before it can abandon it. Until then a changed set is `vm-busy`. A new attempt does not
+  check the health of the devices again.
+- `initialize` trusts its caller that no VM uses a device. If the state is on a file system
+  that is cleared while VMs run, that must not be taken for a first boot.
+- The broker stops no VM and has no timer. A launcher that does not poll delays the host
+  indefinitely, but never causes sharing. A demand cannot be cancelled.
+- After a restart the host may still be using a device that is no longer `host-ready`. VMs
+  stay blocked from it.
+- A released device without a demand is immediately free for the next VM, as in the ledger.
+  Fole does not check that it was reset.
+- A key that was released can be used again. A very late copy of an old `reserve` can thus
+  take a free device, which stays held under a new generation until it is given up.
+- Each UID can have eight connections at once; all UIDs without a role share eight. Further
+  ones are closed. This does not limit how often a peer connects.
+- CPU and memory reservations (`ResourceLedger`) remain separate in each process.
+
+**Exit evidence from systemd units.** `CgroupVmMonitor` is a `VmMonitor` for VMs that each run
+in their own systemd service or scope, on cgroup version 2. `watch` takes the VM ID, the unit's
+`ControlGroup` path, and the QEMU binary. It refuses paths with `..`, empty or hidden
+components, or characters that unit names do not have, paths that do not end in a service or
+scope, a cgroup or VM that is already watched, and a binary that is a symlink or not ELF.
+
+| Observation | Evidence |
+| --- | --- |
+| A member of the cgroup runs the binary, also if the file was moved, replaced, or deleted since | `Running` |
+| The cgroup exists, every member was read, and none runs the binary | `Exited` |
+| The cgroup is missing, has a child cgroup, or changed during the observation | `Unknown` |
+| A listed process is gone, unreadable, malformed, or reports another cgroup, as after PID reuse | `Unknown` |
+| A member runs another file that was deleted, or the configured binary is missing | `Unknown`, unless a member is known to run the binary |
+
+Each process is read through one opened `/proc/<pid>`, which never refers to a later process
+with the same PID. `cgroup.threads` is read besides `cgroup.procs`, so that a process whose main
+thread ended first is not missed.
+
+`Exited` means that QEMU is absent now. It is also the answer before the first start and
+between fork and exec, and the monitor does not remember earlier answers. **Absence alone
+therefore does not justify giving up a lease.** The broker refuses `release` until it saw QEMU
+run under the lease. The launcher may request `release` or `abandon` only when it can no longer
+start QEMU under that lease: after it reaped the QEMU process that it started, or after it gave
+up starting one. Further limits:
+
+- systemd removes the cgroup of a stopped unit, and the evidence is then `Unknown` for good.
+  Release while the launcher, or another process of the unit, still runs there. If that was
+  missed, the next launcher process in the same unit can reserve the same devices with a fresh
+  key, and then start QEMU or abandon the new lease.
+- Only the unit's own cgroup and the configured file count. QEMU in another unit, behind a
+  wrapper that executes another file, as a copy, or moved away before the monitor was
+  configured is not recognized, and `Exited` would then be wrong. So are helper processes
+  that hold a device without running the binary.
+- `/proc/<pid>/exe` of every process in the unit must be readable, usually as root or with
+  `CAP_SYS_PTRACE`. The monitor must share the PID and cgroup namespaces of the unit.
+- Processes and threads that come and go in the unit cause `Unknown`. Ask again.
+- After an upgrade deleted the launcher's own running binary, the evidence is `Unknown` until
+  the launcher is restarted.
+
+Its tests in `src/broker/cgroup_monitor.rs` use a fake cgroup and `/proc`. One ignored test
+follows a real process and must run in its own unit.
+
+`tests/broker_contract.rs` covers these rules over the socket, and with several UIDs through
+`Broker::handle`, because a test cannot change its UID. `tests/broker_process_contract.rs`
+races clients in separate processes.
 
 ##### Device profiles
 
@@ -905,7 +1209,7 @@ demand and performs the stop when it is due:
 
 | Demand state | Effect | Result |
 | --- | --- | --- |
-| Before the deadline | None | `AwaitCheckpoint` |
+| Before the deadline, no accepted answer | None | `AwaitCheckpoint` |
 | Due, VM `Running` or `Stopping` | Immediate stop, without guest shutdown grace | `AwaitQuiescence`, or an error |
 | Due, VM `Failed` | Check liveness. Stop if live or unknown; do nothing only after confirmed exit | `AwaitQuiescence`, or an error |
 | Due, VM `Stopped` | None | `AwaitQuiescence` |
@@ -942,7 +1246,7 @@ Consumers that share a ledger must:
   may lock it but must release it before returning;
 - read `Instant::now` after acquiring the lock for a demand, because waiting for
   a start in progress would otherwise use up the checkpoint grace;
-- call `enforce_host_demand` by each deadline and again after any error. The
+- call `enforce_host_demand` after an accepted checkpoint report, by each deadline, and again after any error. The
   manager has no timer, and `HypervisorManager::reconcile` does not consult the
   ledger.
 
@@ -952,7 +1256,8 @@ After a restart, consumers must, in this order:
    state cannot be established as `Unknown`, not `Ready`.
 2. Assign each `Ready` device to the VM recorded for it. A live VM is stopped if
    any of its devices is missing, not `Ready`, or not assigned to it.
-3. Repeat any host demand that is still needed. Old demand identities are invalid.
+3. Repeat any host demand or idle reservation that is still needed. Old demand
+   identities are invalid.
    A live VM with a demanded device is stopped without a checkpoint period. To
    offer one, place the demand after recovery instead.
 4. Call `with_store_and_device_ledger`, or `with_store_and_authorization` with the
@@ -1053,8 +1358,8 @@ Acceptance evidence for the assignment and ledger slice includes inventory valid
 assignment, exclusivity, readiness, release, and ownership retention after a
 health change. `tests/device_preemption_contract.rs` covers grace limits, the
 deadline edge, repeated demands, mismatched and stale confirmations, the single
-stop action, cancellation, device independence, and reservation until host use
-ends. `tests/manager_preemption_contract.rs` covers start admission, lock scope,
+stop action, checkpoint reports, cancellation, device independence, reservation
+until host use ends, and reservation of idle devices. `tests/manager_preemption_contract.rs` covers start admission, lock scope,
 poisoning, late installation, recovery, and demand enforcement, including stop
 retries, inconsistent records, and persistence failures, with a fake backend.
 These tests use no hardware. Remaining work includes backend process supervision, a complete

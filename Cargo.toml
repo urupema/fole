@@ -7,3 +7,7 @@ description = "Backend-neutral VM lifecycle and resource management with QEMU ad
 readme = "README.md"
 repository = "https://github.com/urupema/fole"
 keywords = ["hypervisor", "qemu", "kvm", "virtual-machine"]
+
+# Safe wrappers for SO_PEERCRED and geteuid; the crate itself forbids unsafe code.
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["socket", "user"] }

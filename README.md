@@ -50,9 +50,11 @@ Fole has no built-in scheduler and does not bound the enforcement delay. The
 [architecture document](docs/architecture.md) lists what the host runtime must
 provide under phase 4.
 The QEMU adapter owns child processes, creates a private per-VM QMP socket,
-checks the QMP handshake, and starts headless guests. Normal stop first sends
-ACPI powerdown, waits for the configured grace period, then escalates to QMP
-quit. If the VM has evdev inputs, an owned process that outlasts both is killed, so
+checks the QMP handshake, and starts headless guests. Normal stop checks whether
+the guest is suspended, wakes it if needed, sends ACPI powerdown, and repeats the
+request at one-third intervals during the configured grace period, which unanswered
+repeats do not extend, before escalating
+to QMP quit. If the VM has evdev inputs, an owned process that outlasts both is killed, so
 that the host gets its keyboard and mouse back. Immediate stop sends QMP `quit`
 without that grace period and kills an owned child if it remains alive after one
 second. A detached QEMU process that
@@ -198,12 +200,37 @@ confidential GPU processing.
 
 The ledger also models host-priority preemption for a guest-owned device. A
 consumer can grant the guest up to five seconds to checkpoint, then receives a
-one-time stop action. Repeated demands do not extend the monotonic deadline,
+one-time stop action. If the guest answers earlier, relay it with
+`DeviceAssignmentLedger::report_checkpoint` as `Saved` or `Refused`, and the stop is
+due at once instead of at the deadline. `checkpoint_outcome` returns the answer, or
+`None` if none arrived in time. Repeated demands do not extend the monotonic deadline,
 and host use stays blocked until the provider confirms that the device is
 quiesced. This state is in memory and the ledger trusts, but cannot verify, the
 provider's confirmation. It does not checkpoint a guest, stop a VM, detach or
 reset a device, clear GPU memory, or make an assignment safe. Consumers must
 integrate those operations.
+
+If the owner's desktop needs a device that no VM owns, hold it with
+`DeviceAssignmentLedger::reserve_idle_for_host`, so that a training VM cannot claim it
+during a game or session. Being idle does not count as quiesced: the host may use the
+device only after `confirm_idle_quiesced`. VMs stay blocked until `end_host_use`, or
+until `reserve_devices_from_host` hands the device to the desktop VM. Fole does not
+detect that the owner needs a device.
+
+A ledger covers one process only. If VMs are started by separate processes, run one
+`broker::Broker` (Linux) and have every launcher reserve its devices there with
+`BrokerClient` before it starts a VM. Peers are identified by the UID that the kernel
+records for their Unix socket connection. A VM's devices are freed only by a request for the
+current lease generation that the broker's own `VmMonitor` backs with evidence of the VM's
+absence, never by a disconnect or restart: `Release` if the broker saw the VM run under that
+lease, `Abandon` if it did not. Each new launch attempt creates a fresh random `LeaseKey`, and
+only its retries reuse it. The broker then replaces the generation of an exited VM's lease, so a
+late `Abandon` of an earlier attempt has no effect. A reply with another key is the lease of a
+VM that already runs: adopt it and start no other. For VMs in systemd units, `broker::CgroupVmMonitor` provides that evidence. It reports
+that QEMU is absent now, which is also true before QEMU first starts, so a launcher must
+request either only when it can no longer start it. The managers do not call the broker themselves, and the broker does not
+coordinate CPUs or memory. See
+[the protocol and its limits](docs/architecture.md#device-broker-for-separate-processes).
 
 Share the ledger with the manager as an `Arc<Mutex<DeviceAssignmentLedger>>` to
 block starts while a device is demanded or in host use. Without a configured
@@ -219,9 +246,15 @@ ledger, the manager does not check device readiness, ownership, or demands.
 
 The manager holds the ledger lock until the backend start returns, so a host
 demand waits for a start in progress. A poisoned lock rejects those starts. The
-manager never confirms devices, and no start or stop assigns or releases them.
+manager never confirms devices, and no start or stop assigns or releases them, with one
+exception: before recovery checks any VM, every VM not saved as `Stopped` becomes the
+owner of its devices that the rebuilt ledger lists without one, so that no other manager
+can claim them. They stay owned if recovery then fails for any reason, or if the VM had
+to be stopped. A successful recovery removes the entries it added for VMs that had
+exited. Existing owners are never replaced. If the saved state cannot be loaded or is
+invalid, nothing is added.
 
-Two explicit calls change ownership, for example to keep a visible desktop VM's
+Three explicit calls change ownership, for example to keep a visible desktop VM's
 display and inputs away from a separate headless VM:
 
 - `HypervisorManager::reserve_devices` claims every device configured for a stopped
@@ -230,6 +263,12 @@ display and inputs away from a separate headless VM:
 - `HypervisorManager::release_devices` returns them after the VM is `Stopped` and the
   backend confirms that it is inactive. With QEMU, a VM without a launch record cannot
   be confirmed, so its release is refused.
+- `HypervisorManager::reserve_devices_from_host` does the same as `reserve_devices`, and
+  also takes over devices that the host obtained through the demands listed by the
+  caller. It hands preempted devices to the owner's desktop VM in one step, so another
+  manager cannot claim one in between. Every demanded device must have been released by
+  its previous VM and confirmed as quiesced. Otherwise nothing changes. Fole does not
+  verify that confirmation or reset any device.
 
 The configured assignments survive a release, so another VM of the same manager still
 cannot use the devices until they are detached. `QemuBackend` accepts only vhost-user
@@ -254,11 +293,12 @@ from its launch configuration, so names do not matter, and evdev inputs set with
 attaching a device to a headless VM. VMs saved by an earlier version are restored as
 `Headless`. A running one is kept, but its next start needs the right profile.
 
-Call `HypervisorManager::enforce_host_demand` by a demand's deadline to stop the
+Call `HypervisorManager::enforce_host_demand` after an accepted checkpoint report, and
+at the latest by a demand's deadline, to stop the
 ledger owner and any other registered VM whose metadata names the device. A
 `Failed` state is not treated as proof of exit. The manager checks liveness and
 attempts a stop when the process is live or its status is unknown.
-Before the deadline it does nothing. Call it again after an error to retry a
+Before the stop is due it does nothing. Call it again after an error to retry a
 stop that did not complete. The manager has no timer. A stopped VM does not mean
 that the device is quiesced, so the host must still wait for the provider's
 confirmation. See
