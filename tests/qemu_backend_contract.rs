@@ -834,35 +834,91 @@ fn qemu_backend_reconnects_to_a_vm_after_manager_restart() {
         second_manager.state(71),
         Some(fole::lifecycle::VmState::Running)
     );
-    assert!(
-        second_manager.stop(71).is_err(),
-        "a detached process exit has no positive evidence"
-    );
+    second_manager.stop(71).unwrap();
     assert_eq!(
         second_manager.state(71),
-        Some(fole::lifecycle::VmState::Stopping)
+        Some(fole::lifecycle::VmState::Stopped)
     );
-    assert!(second_manager.reconcile(71).is_err());
-    assert_eq!(
-        second_manager.state(71),
-        Some(fole::lifecycle::VmState::Stopping)
-    );
+    assert_eq!(second_manager.resources().available().memory_mib, 256);
+    second_manager.start(71).unwrap();
+    second_manager.stop_immediately(71).unwrap();
     drop(second_manager);
+    std::fs::remove_dir_all(directory).unwrap();
+}
 
-    let saved_state = std::fs::read(&state_path).unwrap();
-    assert!(
-        fole::manager::HypervisorManager::with_store(
-            fole::qemu::QemuBackend::new(runtime),
-            fole::reservation::ResourceLedger::new(VmConfig {
-                vcpus: 2,
-                memory_mib: 256,
-            }),
-            Box::new(fole::file_store::FileManagerStore::new(state_path.clone())),
+/// The process record sits beside the QMP socket, so saved manager state is the
+/// same with and without it.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_qemu_that_exits_while_no_manager_runs_is_recovered_from_its_process_record() {
+    use fole::{lifecycle::VmState, manager::HypervisorManager};
+    use std::io::Write;
+
+    if std::env::var_os("FOLE_QEMU_BINARY").is_none() {
+        return;
+    }
+    let directory = std::env::temp_dir().join(format!("fole-qemu-gone-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (executable, monitor) = qemu_with_second_monitor(&directory);
+    let state = directory.join("manager.state");
+    let record = directory.join("runtime/vm-92/process");
+    let config = VmConfig {
+        vcpus: 1,
+        memory_mib: 64,
+    };
+    let restore = || {
+        let mut backend = fole::qemu::QemuBackend::new(directory.join("runtime"));
+        backend
+            .configure_vm(
+                92,
+                QemuLaunchConfig {
+                    executable: executable.clone(),
+                    machine: "q35".into(),
+                    cpu: "max".into(),
+                    accelerator: QemuAccelerator::Tcg,
+                    disks: vec![],
+                    networks: vec![],
+                },
+            )
+            .unwrap();
+        HypervisorManager::with_store(
+            backend,
+            fole::reservation::ResourceLedger::new(config),
+            Box::new(fole::file_store::FileManagerStore::new(state.clone())),
         )
-        .is_err(),
-        "recovery must not record an unconfirmed exit"
-    );
-    assert_eq!(std::fs::read(&state_path).unwrap(), saved_state);
+    };
+    let mut manager = restore().unwrap();
+    manager.register(92, config).unwrap();
+    manager.start(92).unwrap();
+    drop(manager);
+
+    let mut stream = std::os::unix::net::UnixStream::connect(&monitor).unwrap();
+    stream
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"quit\"}\n")
+        .unwrap();
+    // The monitor closes when QEMU exits.
+    let _ = std::io::copy(&mut stream, &mut std::io::sink());
+
+    let saved_state = std::fs::read(&state).unwrap();
+    let evidence = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    assert!(restore().is_err(), "nothing shows that the process exited");
+    assert_eq!(std::fs::read(&state).unwrap(), saved_state);
+
+    std::fs::write(&record, evidence).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut manager = loop {
+        match restore() {
+            Ok(manager) => break manager,
+            Err(error) => assert!(std::time::Instant::now() < deadline, "{error}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(manager.state(92), Some(VmState::Failed));
+    assert_eq!(manager.resources().available(), config);
+    assert_eq!(manager.reset_failed(92), Ok(()));
+    manager.start(92).unwrap();
+    manager.stop_immediately(92).unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1137,6 +1193,55 @@ fn rejects_hard_linked_writable_images_attached_to_two_vms_under_distinct_ids() 
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn an_unconfigured_stopped_vm_does_not_block_another_vms_storage_validation() {
+    let mut backend = fole::qemu::QemuBackend::new(PathBuf::from("/run/fole-storage-plan"));
+    backend
+        .configure_vm(
+            101,
+            QemuLaunchConfig {
+                executable: PathBuf::from("qemu-system-x86_64"),
+                machine: "q35".into(),
+                cpu: "max".into(),
+                accelerator: QemuAccelerator::Tcg,
+                disks: vec![QemuDiskConfig {
+                    id: "owner-boot".into(),
+                    image: PathBuf::from("/var/lib/fole/owner.raw"),
+                    format: DiskFormat::Raw,
+                    read_only: false,
+                }],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+
+    let result = fole::manager::VmBackend::validate_storage_configuration(
+        &backend,
+        &[
+            (
+                101,
+                vec![storage_attachment(
+                    1,
+                    "owner-boot",
+                    StorageRole::Boot,
+                    StorageAccess::ReadWrite,
+                )],
+            ),
+            (
+                202,
+                vec![storage_attachment(
+                    2,
+                    "talos-boot",
+                    StorageRole::Boot,
+                    StorageAccess::ReadWrite,
+                )],
+            ),
+        ],
+    );
+
+    assert_eq!(result, Ok(()));
+}
+
 #[cfg(unix)]
 #[test]
 fn rejects_path_and_inherited_descriptor_aliases_across_vms() {
@@ -1378,7 +1483,10 @@ fn scripted_qmp_peer(
             }
             for request in BufReader::new(stream.try_clone().unwrap()).lines() {
                 let Ok(request) = request else { break };
-                let action = if request.contains("qmp_capabilities") {
+                let action = if ["qmp_capabilities", "query-name"]
+                    .iter()
+                    .any(|command| request.contains(command))
+                {
                     PeerAction::Reply
                 } else {
                     respond(session, &request)
@@ -1475,6 +1583,50 @@ fn reattached_vm_stays_running_when_only_its_qmp_session_is_lost() {
     assert_eq!(backend.is_running(74), Ok(true), "session lost");
     assert_eq!(backend.is_running(74), Ok(true), "session replaced");
     assert!(socket.exists(), "the live VM must stay reachable");
+    std::fs::remove_dir_all(runtime).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn qemu_reports_an_existing_process_as_a_refused_start() {
+    let (runtime, socket) =
+        scripted_qmp_peer("qmp-start-already-running", 89, |_, _| PeerAction::Reply);
+    let mut backend = fole::qemu::QemuBackend::new(runtime.clone());
+    backend
+        .configure_vm(
+            89,
+            QemuLaunchConfig {
+                executable: PathBuf::from("qemu-system-x86_64"),
+                machine: "q35".into(),
+                cpu: "max".into(),
+                accelerator: QemuAccelerator::Tcg,
+                disks: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+
+    let error = fole::manager::VmBackend::start_outcome(
+        &mut backend,
+        89,
+        VmConfig {
+            vcpus: 1,
+            memory_mib: 512,
+        },
+        IsolationProfile::Standard,
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        fole::manager::BackendStartError::Refused(message)
+            if message.contains("AlreadyRunning")
+    ));
+    assert_eq!(backend.is_running(89), Ok(true));
+    assert!(socket.exists());
     std::fs::remove_dir_all(runtime).unwrap();
 }
 
@@ -1646,6 +1798,18 @@ fn reaped_child_is_a_confirmed_exit() {
     std::fs::remove_dir_all(runtime).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn spawn_error_proves_that_this_backend_did_not_launch_the_vm() {
+    use fole::manager::VmBackend;
+
+    let runtime = std::env::temp_dir().join(format!("fole-qmp-spawn-error-{}", std::process::id()));
+    let mut backend = fole::qemu::QemuBackend::new(runtime);
+    let _error = start_minimal_vm(&mut backend, 82, "/fole-test/missing-qemu").unwrap_err();
+
+    assert_eq!(backend.check_running(82), Ok(false));
+}
+
 /// QEMU can exit right after binding its QMP socket, before the backend sees it.
 /// The leftover must not block a retry.
 #[cfg(unix)]
@@ -1666,4 +1830,129 @@ fn failed_real_qemu_launch_does_not_leave_a_blocking_socket() {
         assert!(!socket.exists(), "the dead child's socket must be removed");
     }
     std::fs::remove_dir_all(runtime).unwrap();
+}
+
+/// A new backend confirms the exit of a failed VM from its process record. Without
+/// the record, a missing QMP socket does not prove that the process exited.
+#[cfg(unix)]
+#[test]
+fn failed_vm_recovery_keeps_unknown_vm_stopping_without_failing_manager() {
+    use fole::{lifecycle::VmState, manager::HypervisorManager};
+
+    let directory = std::env::temp_dir().join(format!("fole-qemu-reset-{}", std::process::id()));
+    let state = directory.join("manager.state");
+    let restore = || {
+        let mut backend = fole::qemu::QemuBackend::new(directory.join("runtime"));
+        backend
+            .configure_vm(
+                90,
+                QemuLaunchConfig {
+                    // Exits at once, so the backend reaps its own child.
+                    executable: "false".into(),
+                    machine: "q35".into(),
+                    cpu: "max".into(),
+                    accelerator: QemuAccelerator::Tcg,
+                    disks: vec![],
+                    networks: vec![],
+                },
+            )
+            .unwrap();
+        let resources = VmConfig {
+            vcpus: 1,
+            memory_mib: 64,
+        };
+        HypervisorManager::with_store(
+            backend,
+            fole::reservation::ResourceLedger::new(resources),
+            Box::new(fole::file_store::FileManagerStore::new(state.clone())),
+        )
+    };
+
+    let mut manager = restore().unwrap();
+    let config = VmConfig {
+        vcpus: 1,
+        memory_mib: 64,
+    };
+    manager.register(90, config).unwrap();
+    assert!(manager.start(90).is_err());
+    assert_eq!(manager.state(90), Some(VmState::Failed));
+    assert_eq!(manager.reset_failed(90), Ok(()));
+    assert_eq!(manager.state(90), Some(VmState::Stopped));
+    assert!(manager.start(90).is_err());
+    drop(manager);
+
+    #[cfg(target_os = "linux")]
+    {
+        let recovered = restore().unwrap();
+        assert_eq!(recovered.state(90), Some(VmState::Failed));
+        assert_eq!(recovered.resources().available(), config);
+        drop(recovered);
+        std::fs::remove_file(directory.join("runtime/vm-90/process")).unwrap();
+    }
+    let recovered = restore().unwrap();
+    assert_eq!(recovered.state(90), Some(VmState::Stopping));
+    assert_eq!(
+        recovered.resources().available(),
+        VmConfig {
+            vcpus: 0,
+            memory_mib: 0,
+        },
+        "the possibly-live VM keeps its reservation"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn real_qemu_that_exits_on_its_own_can_be_reset_and_started_again() {
+    use fole::{lifecycle::VmState, manager::HypervisorManager};
+    use std::io::Write;
+
+    if std::env::var_os("FOLE_QEMU_BINARY").is_none() {
+        return;
+    }
+    let directory = std::env::temp_dir().join(format!("fole-qemu-exit-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (executable, monitor) = qemu_with_second_monitor(&directory);
+    let mut backend = fole::qemu::QemuBackend::new(directory.join("runtime"));
+    backend
+        .configure_vm(
+            91,
+            QemuLaunchConfig {
+                executable,
+                machine: "q35".into(),
+                cpu: "max".into(),
+                accelerator: QemuAccelerator::Tcg,
+                disks: vec![],
+                networks: vec![],
+            },
+        )
+        .unwrap();
+    let config = VmConfig {
+        vcpus: 1,
+        memory_mib: 64,
+    };
+    let mut manager =
+        HypervisorManager::new(backend, fole::reservation::ResourceLedger::new(config));
+    manager.register(91, config).unwrap();
+    manager.start(91).unwrap();
+
+    // Ends QEMU without the manager, as a guest power-off would.
+    let mut stream = std::os::unix::net::UnixStream::connect(&monitor).unwrap();
+    stream
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"quit\"}\n")
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while manager.reconcile(91) != Ok(VmState::Failed) {
+        assert!(std::time::Instant::now() < deadline, "QEMU did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let reset = manager.reset_failed(91);
+    let restarted = manager.start(91);
+    let stopped = manager.stop_immediately(91);
+    std::fs::remove_dir_all(directory).unwrap();
+    assert_eq!(reset, Ok(()));
+    assert_eq!(restarted, Ok(()));
+    assert_eq!(stopped, Ok(()));
 }

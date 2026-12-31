@@ -101,8 +101,49 @@ Add the QEMU adapter, QMP process ownership, graceful shutdown, liveness
 reconciliation, and manager recovery after restart. Keep launch details in the
 consumer and expose the backend through a replaceable interface.
 
+A backend start error is not proof that the process did not start. The manager
+checks liveness before releasing the just-acquired reservation. If the process is
+live, it attempts immediate shutdown. If liveness is unknown or shutdown cannot
+be confirmed, it keeps the reservation and records `Stopping` for retry.
+Persisted `Failed` records are also checked during recovery and authorization
+enforcement, so stale state cannot make a live process invisible to revocation.
+
+`VmBackend::start_outcome` lets a backend identify a refusal that it knows happened
+before process creation. Such a refusal unwinds only the new reservation and leaves
+the existing process untouched. The default maps legacy `start` errors to
+`MayHaveStarted`, which keeps the liveness check and conservative cleanup path.
+QEMU reports its already-running refusal through this typed result.
+
+`HypervisorManager::reset_failed` clears a confirmed inactive failure to `Stopped`.
+`stop_immediately` may move a stale live or uncertain failed process to `Stopping`
+so shutdown can be retried. Reset uses the `ResetRequested` event and the existing
+`VmBackend::check_running`, so adapters need no new operation:
+
+| Condition | Result | State |
+| --- | --- | --- |
+| VM is not `Failed` | `Lifecycle`, backend not contacted | unchanged |
+| Backend confirms the exit | saved, then `Ok` | `Stopped` |
+| Backend reports the VM live | `StillRunning`, VM not stopped | `Failed` |
+| Backend cannot tell | `Backend` | `Failed` |
+| New state cannot be saved | `Store` | `Failed` |
+
+A failed VM whose backend is confirmed inactive holds no CPU or memory reservation.
+When liveness is live or unknown during start failure, shutdown, or recovery, the
+manager keeps or reacquires the reservation while the VM is `Stopping`. A reset does
+not add a reservation or change other VMs, attachments, or device ownership. The next
+start repeats every check, including admission and the device ledger. As before, only
+`start_authorized` consults a runtime authorization controller.
+
+`reset_failed` remains a state reset, not a stop operation. If it reports
+`StillRunning`, use `stop_immediately` to terminate the stale process, then reset
+after the backend confirms exit. `stop_immediately` also checks a `Failed` record
+before treating it as inactive. A QEMU backend created after a manager restart
+may not have enough process evidence to prove exit; recovery still attempts an
+immediate stop and keeps an unconfirmed process in `Stopping`.
+
 Acceptance evidence includes real QEMU TCG and KVM lifecycle tests, independent
-QMP endpoints for concurrent VMs, and restart reattachment tests.
+QMP endpoints for concurrent VMs, restart reattachment tests, and reset tests for
+each row above, across manager restarts, and with a real QEMU that exits on its own.
 
 ### Phase 3 — capabilities and security profiles — in progress
 
@@ -163,14 +204,14 @@ active VM nor invalidates credentials.
 
 `with_store_and_authorization` applies the decision during recovery. `with_store`
 and `with_store_and_device_ledger` are unchanged and do not consult a controller.
-For every record persisted as `Starting`, `Running`, or `Stopping`, it checks
-liveness, reads the decision once, and then:
+For every record persisted as `Starting`, `Running`, `Stopping`, or `Failed`, it
+checks liveness, reads the decision once, and then:
 
 | Decision | Backend reports live | Backend reports exited | Liveness unknown |
 | --- | --- | --- | --- |
-| `Valid` | ordinary recovery rules | ordinary recovery rules | stop, then `Failed` |
-| `Expired` or controller error | stop, then `Stopped` | ordinary recovery rules | stop, then `Stopped` |
-| `Revoked` | invalidate, stop, then `Stopped` | invalidate, then ordinary rules | invalidate, stop, then `Stopped` |
+| `Valid` | ordinary recovery rules; a persisted `Failed` VM is stopped and stays `Failed` | ordinary recovery rules; a persisted `Failed` VM stays `Failed` | stop, then `Failed` |
+| `Expired` or controller error | stop, then `Stopped`; a persisted `Failed` VM stays `Failed` after confirmed exit | ordinary recovery rules; a persisted `Failed` VM stays `Failed` | stop, then `Stopped` |
+| `Revoked` | invalidate, stop, then `Stopped`; a persisted `Failed` VM is checked and stopped if live | invalidate, then ordinary rules; a persisted `Failed` VM is checked | invalidate, stop, then `Stopped` |
 
 An unconfirmed stop always gives `Stopping` with resources reserved. A failed
 invalidation never prevents the stop. The optional device ledger still applies to
@@ -182,7 +223,10 @@ drop the only handle that can retry them. `AuthorizedRecoveryError` is reserved 
 a missing manager. A load or validation error means nothing was checked or stopped.
 A reservation or save error comes after every record was checked, carries the
 failures met so far, and leaves the stored records active, so a retry checks them
-again. Records persisted as `Stopped` or `Failed` are not checked.
+again. Records persisted as `Stopped` are not checked. Persisted `Failed`
+records are checked because a backend error or earlier state loss may have left a
+live process behind. Revocation still invalidates credentials for an inactive
+failed record.
 
 Expiry uses immediate backend shutdown. Revocation asks the consumer to
 invalidate credentials first, then attempts immediate shutdown even if
@@ -193,13 +237,14 @@ backend sends QMP `quit` without the normal guest grace period and kills an
 owned child if it remains alive after one second. A detached process that
 ignores QMP cannot be force-killed by the current adapter.
 
-The QEMU backend confirms an exit only by reaping a child that it started. For a
-detached process, neither a lost QMP session nor a refused or missing socket
-proves an exit: a live process can lose its session, and its socket file can be
-removed by something else. The adapter reconnects while the socket answers.
-Otherwise it returns `LivenessUnknown` and leaves the socket in place.
+The QEMU backend confirms an exit by reaping a child that it started or, for a
+detached process, from the process record described below. Neither a lost QMP
+session nor a refused or missing socket proves an exit: a live process can lose
+its session, and its socket file can be removed by something else. The adapter
+reconnects while the socket answers. Without proof it returns `LivenessUnknown`
+and leaves the socket in place.
 
-After reaping its own child, the adapter removes the QMP socket only if the path
+After a confirmed exit, the adapter removes the QMP socket only if the path
 still holds the socket it recorded: same device, inode, and creation time where
 the filesystem reports one, and still a socket. Creation time matters because
 inode numbers can be reused. That socket must also refuse connections, because
@@ -211,25 +256,71 @@ only if it refuses connections. The checks and the removal are separate system
 calls, so the runtime directory must stay private to one manager. A socket that is
 kept blocks a new `start` of that VM while it exists.
 
-This has a real cost. **A detached VM cannot currently be confirmed as stopped,
-even after a normal, successful shutdown:**
+Each launch writes `vm-<id>/process` beside the QMP socket. The manager's saved
+state and its format are unchanged. The record holds the PID, its start time, the
+boot ID, the machine ID, and the PID and time namespaces. A later backend on the
+same runtime directory compares it with `/proc`:
 
-- `stop` and `stop_immediately` still send their QMP requests, but return an
-  error. The VM stays `Stopping` and keeps its resources, and retries give the
-  same result.
-- If an active VM's process is unreachable when a manager restarts, including
-  after a host reboot, `with_store` returns an error. That blocks recovery of
-  every VM in the store. The saved state is not changed.
-  `with_store_and_authorization` instead attempts a stop, keeps that VM
-  `Stopping` with its resources reserved, and recovers the others.
-- `start` refuses a VM whose socket exists but does not answer. When no socket
-  exists and the backend has no earlier record of the VM, `start` proceeds and
-  relies on the manager's recorded state.
+| Observation | Result |
+| --- | --- |
+| Same PID and start time | alive |
+| PID absent, or used by a process with another start time | exited |
+| Same process, but a zombie with no other thread | exited |
+| Another boot ID, same machine ID and PID namespace | exited (host reboot) |
+| Another boot ID, machine ID different or not known | unknown |
+| Another PID or time namespace | unknown |
+| `/proc` mounted with `hidepid`, or for another PID namespace | unknown |
+| Record missing, damaged, or of another version | unknown |
 
-Fole has no operation to resolve these states. An operator must establish that
-the process is gone by other means and repair the saved state outside the
-library. The fix is positive exit evidence, such as a persisted process identity
-that is safe against PID reuse. That is not implemented.
+An exit also requires that nothing listens on the QMP socket. The earlier record
+is removed before each spawn, and a start fails if it cannot be, because it would
+prove an exit while the new process is alive. The record is kept after an exit, so
+a manager that restarts again can still confirm it.
+
+The record can prove an exit, but not that the process answering on a socket belongs
+to this VM. Each launch is therefore also named with QEMU's `-name`: `fole:vm-<id>`, or
+`fole:<owner>:vm-<id>` after `QemuBackend::with_owner`. Whenever the adapter connects, it
+asks for that name before anything else:
+
+| Reported name | Result |
+| --- | --- |
+| Same VM ID and owner | adopted |
+| Another VM ID or owner | `ForeignProcess` |
+| None, and this backend has no owner | adopted (launched by an earlier version) |
+| None, and this backend has an owner | `ForeignProcess` |
+
+A foreign process gets no stop request, and its socket and record stay in place. A
+start is refused before anything is launched, so the manager leaves the VM `Stopped`
+and releases only that attempt's reservation. Separate managers, such as one for the
+desktop VM and one for Talos VMs, should each set their own owner and keep it across
+restarts.
+
+Limits:
+
+- The owner is not saved and does not cover the files in the runtime directory. In a
+  directory shared by mistake, one manager can still read the exit record of the
+  other's process with the same VM ID. Use one directory per manager.
+- The name prevents mistakes between managers of the same user. It does not
+  authenticate a hostile process.
+- Setting or changing the owner makes VMs that are already running foreign. Stop them
+  first. A wrapper must not change `-name`.
+
+- A manager that dies between the spawn and the write leaves no record. If the
+  identity cannot be read or written, the start still succeeds without one. After
+  a failed spawn there is no record either. A later manager then reports the exit
+  as unknown, and an operator must establish it and repair the saved state.
+- A reboot is recognized only if the runtime directory survives it. On a tmpfs
+  such as `/run`, the record is lost.
+- A manager moved to a new container has another PID namespace and cannot confirm
+  exits from the old one. A process launched by an earlier version has no record.
+- The record names the launched executable. A wrapper must `exec` QEMU.
+- `start` refuses a VM whose recorded process is alive or whose socket exists but
+  does not answer, unless the exit is proven. When no socket or usable record
+  exists, it relies on the manager's recorded state.
+- The record proves only a process exit, not device, DMA, or memory quiescence. It
+  is not used to signal a process, so a detached QEMU that ignores QMP still cannot
+  be killed. It is not protected against someone who can write to the runtime
+  directory.
 
 Still needed are a durable lease source and stale-response policy, and a durable
 credential invalidation integration. Fole does not run a background monitor. A
@@ -331,9 +422,10 @@ Attachment sets are validated for unique identities and at most one boot volume.
 They can be changed only while a VM is stopped. The manager persists attachment
 metadata, rolls back in-memory changes after store failures, validates backend
 support before resource reservation, and checks stored metadata during recovery.
-The file store writes format v5. It migrates v1/v2 records with no attachments,
-v3 records with no network attachments, and v4 records with no device
-assignments.
+The file store writes format v6. It migrates v1/v2 records with no attachments,
+v3 records with no network attachments, v4 records with no device
+assignments, and v1 to v5 records as `Headless` with their device assignments kept.
+Earlier versions of Fole cannot read v6.
 The QEMU adapter requires a matching launch disk for each attachment, checks
 access-mode parity, and maps the boot role to QEMU boot order.
 
@@ -356,6 +448,11 @@ inode, block devices by `dev_t`, and open inherited descriptors by the same
 identity. This detects hard links, symlinks resolving to the same file, identical
 block devices, and path-to-descriptor aliases. A second VM using the exact same
 identity is refused, including read-only attachments.
+
+QEMU applies this cross-VM check only to guests with launch configurations.
+An unconfigured stopped VM cannot start, but its storage metadata does not block
+an independently configured guest. When its launch configuration is added, its
+aliases join the same validation set before a later storage change or start.
 
 This is an exact-target check. Distinct block partitions have different `dev_t`
 values and remain distinct. It does not discover a partition's parent disk,
@@ -553,8 +650,13 @@ to the builder together with the VM's other bindings.
   repeated within the list, are refused when set and leave the earlier list in place.
 - An ID that repeats another device of the VM is refused at start, before QEMU is
   launched, because the other devices can still change after the inputs are set.
-- A successful start does not show that QEMU grabbed the devices. QEMU's standard error
-  is discarded, so its messages about a device are not reported.
+- A successful start does not show that QEMU grabbed the devices. A failed start
+  reports the beginning of QEMU's standard error, for example that it could not open a
+  device. Messages after a successful start are lost.
+- `stop` of a VM with inputs does not give up while an owned process still holds them. A
+  failed powerdown request is followed by the usual grace period and QMP `quit`, and
+  then the process is killed. For a VM without inputs, `stop` returns an error instead.
+  A reattached process cannot be killed, so its inputs stay grabbed if it ignores QMP.
 
 `tests/qemu_evdev_input_contract.rs` covers the arguments and refused backend settings.
 `tests/qemu_backend_contract.rs` covers refusal while running.
@@ -562,6 +664,50 @@ to the builder together with the VM's other bindings.
 with inputs, firmware, and inherited disks combined, and after manager recovery. QEMU 11.1.4 parsed the
 object syntax and escaped comma with a nonexistent path. No physical input device,
 grab, hotkey, or guest event was tested.
+
+#### Desktop passthrough
+
+`QemuDesktopPassthroughConfig` combines one or more VFIO groups, `displays`, with the
+evdev `inputs` selected for the same VM.
+`QemuBackend::configure_vm_with_desktop_passthrough` stores both with the launch
+configuration. Consumers choose the VM, devices, and policy; Fole has no notion of a
+particular product, seat, or user.
+
+- Grabbing inputs requires a passed-through display. QEMU grabs every input at start,
+  whatever its `grab_all` value, so the rule covers all inputs. An empty `displays` is
+  refused with `NoDisplayGroup`, and each group must contain a function with PCI base
+  class `0x03`, or planning returns `NoDisplayFunction`.
+- The class comes from the live inventory at device validation and again before QEMU is
+  launched. Recovery checks only the configuration, as for other VFIO groups.
+- Invalid inputs, a PCI function configured for another VM, and an already configured
+  VM are refused, and the call then configures nothing.
+- The group rules are unchanged: each is a whole IOMMU group, bound to `vfio-pci`, on a
+  Q35 machine, and matches one persisted device assignment. A function listed twice, in
+  one group or in two, is refused. A display whose audio function is in another IOMMU
+  group cannot include that second group here.
+- `set_inputs` can later replace the inputs, because the display requirement stays.
+- The rule applies to this contract only. `set_inputs` on a VM configured another way,
+  and `QemuBindings::inputs`, still accept inputs without a display.
+- A display controller may have no video output. Fole does not check for a connector,
+  a monitor, or a guest driver.
+
+`plan_vfio_display_groups` makes the display check for callers of the argument builders,
+who pass its plan as `QemuBindings::vfio` next to `inputs`.
+
+- `QemuBackend::with_start_timeout` sets how long a start waits for QMP, 5 seconds by
+  default. QEMU answers only after pinning all guest memory for the physical functions.
+  A start that takes longer is killed, which releases the devices, and fails. QEMU
+  listens before it sets up devices and queues few connections, so a start waits for the
+  greeting on one connection instead of retrying with new ones. The two commands after
+  the greeting can add up to 2 seconds each.
+- A display group stays configured for its VM in this backend after the VM stops. Handing
+  it to another VM needs a new backend.
+
+`tests/qemu_desktop_passthrough_contract.rs` covers planning, arguments, refused
+configurations, stop escalation, and start errors. Unit tests in `src/qemu/backend.rs`
+use a synthetic inventory and a stand-in executable, and take one desktop VM through
+stop, restart, manager recovery, and a stop that the guest ignores. No physical display
+or input device was used, so no real grab or release was observed.
 
 ### Phase 7 — network and gateway policy — in progress
 
@@ -629,6 +775,40 @@ operations and must confirm only after completing what their hardware requires.
 The ledger trusts the confirmation and cannot verify it. A guest checkpoint or VM
 exit alone is not sufficient evidence.
 
+#### NVIDIA sharing with Leandro
+
+Leandro is a concrete vhost-user provider for a host NVIDIA driver. Its backend
+process is per VM and serves VirtIO device ID 60 with two queues of 256 entries.
+The NVIDIA device stays attached to the host driver and is shared between the
+backend and guest. This is a different ownership model from VFIO, which assigns a
+complete IOMMU group to one guest. A consumer must not configure VFIO for the
+same GPU while also starting a Leandro backend for it.
+
+Fole can express the Leandro vhost-user PCI attachment through
+`QemuVhostUserDeviceConfig`, including the VirtIO ID and queue geometry. The
+current development revision of the Urupema QEMU fork now has a fixed
+`vhost-user-nvrm-pci` device for this
+contract. This does not provide the Leandro process supervisor, NVIDIA device
+permissions, driver compatibility checks, guest driver installation, display
+streaming, or safe GPU preemption. QEMU's generic `vhost-user-test-device-pci`
+remains a development/prototyping model and is not needed for this Leandro
+device.
+
+Leandro's published security boundary does not establish containment of hostile
+guests. Until that changes and is independently tested, this path is for trusted
+guests only and does not authorize sensitive workloads. Two backend sockets are
+required when both the owner VM and Talos use the same host GPU. The consumer
+must also ensure each backend has the intended GPU access and that teardown is
+confirmed before reassigning or resetting hardware.
+
+The interactive owner-VM path may render to Leandro's virtual display and return
+frames through a guest streaming service to a local or remote client. This can
+avoid passing the physical GPU through to the owner VM, but it is not a physical
+display-engine handoff. Local presentation still needs a host-side client and
+display session. A headless host can instead leave presentation to a separate
+client. Keyboard and pointer events then travel through that streaming session.
+No such end-to-end display/input session is implemented or tested by Fole.
+
 Consumers relay the checkpoint request, poll by the deadline, perform and retry
 the stop (directly or through the manager, described below), and keep the host
 off the device until it is ready. The ledger has no timer, so late polling delays
@@ -655,11 +835,70 @@ is cancelled or `end_host_use` is called.
   checked because the lock is poisoned, is stopped immediately. It becomes
   `Failed`, or stays `Stopping` with its resources reserved if the stop is not
   confirmed.
-- The manager never assigns, releases, or confirms a device. It changes ledger
-  state only by polling a demand in `enforce_host_demand`. A VM stop, a recovery stop, or QMP `DEVICE_DELETED` does not end a
+- The manager changes ledger state only in `reserve_devices`, `release_devices`, and
+  when `enforce_host_demand` polls a demand. It never confirms a device. A VM stop, a recovery stop, or QMP `DEVICE_DELETED` does not end a
   demand or establish that a GPU is quiesced.
 - Each requested inventory device must retain the same guest device ID recorded
   in the ledger. A mismatch rejects start and makes recovery stop the live VM.
+
+`reserve_devices(vm_id)` and `release_devices(vm_id)` make ownership changes explicit:
+
+| VM | `reserve_devices` | `release_devices` |
+| --- | --- | --- |
+| `Stopped`, backend confirms inactive | Claims the whole configured set or nothing | Releases every device of the VM |
+| `Stopped`, still live or liveness unknown | Same as above | `StillRunning` or `Backend`; keeps all |
+| `Starting`, `Running`, `Stopping`, `Failed` | `DeviceBusy` | `DeviceBusy`; keeps all |
+
+- `Stopped` is not enough for a release, because a refused start ends in `Stopped`
+  while an earlier process may still use the identity. A `Failed` VM needs
+  `reset_failed` first.
+- A stop or a failed start keeps the reservation, so the VM can start again without
+  another VM taking its devices in between.
+- A release keeps the configured assignments and any host demand. It is not evidence
+  of a device reset, a driver change, or safe reuse.
+- A QEMU VM without a launch record has unknown liveness, so its reservation cannot be
+  released this way, even if it never started.
+- `tests/desktop_ownership_contract.rs` covers a desktop VM with a display group and
+  two inputs next to a headless VM, using a fake backend. `QemuBackend` refuses inputs
+  as device assignments, so ledger ownership of evdev inputs is not available with QEMU.
+- Ownership does not stop a consumer from giving desktop devices to a headless VM once
+  they are released and detached. The device profile below does.
+
+##### Device profiles
+
+`DeviceProfile` states which `DeviceClass`es a VM may use, independently of the ledger
+and of its isolation profile:
+
+| Class | `Headless` (default) | `OwnerDesktop` |
+| --- | --- | --- |
+| `Display`, `Input`, `HostPci` | Refused | Permitted |
+| `Unclassified` | Refused | Permitted |
+| `Paravirtual` | Permitted | Permitted |
+
+- The backend classifies devices from its own launch configuration, through
+  `VmBackend::device_class` and `VmBackend::launch_device_classes`. No VM, device, or
+  product name is consulted. A backend that does not classify its devices yields
+  `Unclassified`, which a headless VM cannot use.
+- `QemuBackend` reports a desktop display group as `Display`, other VFIO groups as
+  `HostPci`, and evdev inputs as `Input`. A vhost-user device is `Display` or `Input` if
+  its model or VirtIO ID (16 or 18) says so, and `Paravirtual` otherwise. A headless VM
+  can therefore still use a device such as Leandro's, with VirtIO ID 60.
+- `set_device_assignments` and `attach_device` check added devices only, so a stored
+  device can always be removed. `reserve_devices` checks the whole configured set.
+- `start` checks the assignments and the launch configuration right after the lifecycle
+  check. A refusal reaches no backend validation, admission policy, ledger, reservation,
+  store, or launch.
+- `set_device_profile` needs a stopped VM and refuses a profile that its present devices
+  violate. The change is saved, or left as it was if saving fails.
+- Recovery does not apply the profile. A new backend's configuration does not describe
+  the process already running, and stopping it would lose guest state after an upgrade.
+- The profile binds callers of the manager only. Whoever can call `set_device_profile`
+  can grant the devices, and code that starts a VM through `backend_mut` bypasses it. A
+  backend that adds host devices outside the assignments must report them, and a wrapper
+  must forward both methods.
+
+`tests/device_policy_contract.rs` covers the policy with a fake backend and with
+`QemuBackend` configurations. No physical device was used.
 
 `HypervisorManager::enforce_host_demand(device_id, now)` polls one existing
 demand and performs the stop when it is due:
@@ -668,13 +907,15 @@ demand and performs the stop when it is due:
 | --- | --- | --- |
 | Before the deadline | None | `AwaitCheckpoint` |
 | Due, VM `Running` or `Stopping` | Immediate stop, without guest shutdown grace | `AwaitQuiescence`, or an error |
-| Due, VM `Stopped` or `Failed` | None | `AwaitQuiescence` |
+| Due, VM `Failed` | Check liveness. Stop if live or unknown; do nothing only after confirmed exit | `AwaitQuiescence`, or an error |
+| Due, VM `Stopped` | None | `AwaitQuiescence` |
 | Confirmed | None, even if the VM is still running | `HostReady` |
 
 - The ledger issues `StopGuest` once. Until the demand is confirmed, each later
-  call retries the stop if the manager still records the VM as `Running` or
-  `Stopping`, so a failed backend stop or a failed save of the stop intent is
-  retried by calling again. The manager performs `StopGuest` itself and never
+  call retries the stop if the manager records the VM as `Running` or
+  `Stopping`. A `Failed` state also triggers a backend liveness check and a stop
+  attempt when liveness is live or unknown. A failed stop or failed save of the
+  stop intent is retried by calling again. The manager performs `StopGuest` itself and never
   returns it.
 - `AwaitQuiescence` means only that the manager records the VM as inactive. It is
   not evidence that a GPU is quiesced. Only `confirm_quiesced` makes the host
@@ -691,8 +932,10 @@ demand and performs the stop when it is due:
 
 Consumers that share a ledger must:
 
-- assign devices in the ledger as well as in the manager's VM metadata, and
-  release them only when the VM no longer needs them. The manager verifies both
+- assign devices in the ledger as well as in the manager's VM metadata, preferably
+  with `reserve_devices`, and release them only when the VM no longer needs them,
+  preferably with `release_devices`. `DeviceAssignmentLedger::release` does not check
+  whether the VM is still running. The manager verifies both
   the inventory ID and the guest device ID for every requested assignment;
 - never lock the ledger from a `VmBackend` or `ManagerStore` implementation, or
   start a VM or enforce a demand while holding the lock. Any of these can deadlock. An admission policy

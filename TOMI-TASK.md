@@ -1076,3 +1076,263 @@ Limits: launches with inputs were checked with a script that records its argumen
 with a real QEMU. No physical input device was opened. Device permissions, grabbing, the
 hotkey, `grab_all`, unplugging, and events reaching a guest are untested. A new backend
 needs the setting again. One device listed twice or selected for two VMs is not detected.
+
+## Current slice — reset of a failed VM
+
+Contract: `HypervisorManager::reset_failed(vm_id)` moves a `Failed` VM to `Stopped`
+through the new `VmEvent::ResetRequested`, after `VmBackend::check_running` returns
+`Ok(false)`, and saves the state before returning. A live VM returns the new
+`HypervisorError::StillRunning` and is not stopped. Unknown liveness returns `Backend`,
+a failed save returns `Store`, and both leave the VM `Failed`. Any other state returns
+`Lifecycle` before the backend is contacted. The state file format is unchanged.
+
+Files: `src/lifecycle.rs`, `src/manager.rs`, `tests/lifecycle_contract.rs`,
+`tests/manager_contract.rs`, `tests/authorization_contract.rs`,
+`tests/persistence_contract.rs`, `tests/qemu_backend_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: four contract files did not compile, because the event, error, and method did not
+exist. Against a stub that returned `Ok(())` and changed nothing, 15 of 16 new tests
+failed on assertions, including both QEMU tests. The other one guards that a reset is
+invalid in every state except `Failed`.
+
+GREEN: all 16 pass. The full suite passed 382 tests, both without the QEMU variables and
+with `FOLE_QEMU_BINARY` set. The firmware image and fork variables were not set.
+
+Limits: the real QEMU test ends the process through a second QMP monitor, not a guest
+power-off. After a manager restart, a new `QemuBackend` cannot confirm an earlier exit,
+so the reset returns `LivenessUnknown`. The new event and error variants break consumers
+that match `VmEvent` or `HypervisorError` exhaustively.
+
+## Failed VM liveness enforcement (2026-12-30)
+
+Security review reproduced a case where a backend returned `AlreadyRunning`,
+the manager recorded `Failed` and released resources, and later revocation treated
+the record as inactive while QEMU remained live. A failed backend start is now
+followed by a liveness check. A confirmed inactive process releases its reservation.
+A live process is stopped immediately. Unknown liveness or an unconfirmed stop leaves
+the VM in `Stopping` with its reservation held for retry. Recovery checks persisted
+`Failed` records, and authorization enforcement checks them before treating them as
+inactive. Revoked credentials are invalidated even when a failed VM already exited.
+
+RED/GREEN: regression tests first reproduced the released reservation and skipped
+revocation. The manager, authorization and recovery tests now cover start errors with
+live or unknown liveness, failed shutdown retaining capacity, revocation of a VM
+recorded as failed, and startup recovery stopping a live failed record. Focused
+the full `cargo test --locked --offline` suite passed. The change also passed
+`cargo fmt --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`,
+`cargo doc --locked --offline --no-deps`, and `git diff --check`.
+
+Limits: no guest or real revoked Talos VM was run. QEMU force-stop behavior and
+cross-manager process ownership still depend on backend evidence. Files include
+`src/manager.rs`, `src/lifecycle.rs`, the manager/authorization/recovery contract
+tests, `README.md`, `docs/architecture.md`, and `.aicp`. Not committed.
+
+## Recovery after a failed backend start (2026-12-30)
+
+Contract: a QEMU start that fails before spawning can be confirmed inactive. A
+persisted `Failed` record whose backend liveness is live or unknown gets an
+immediate stop attempt during ordinary recovery. Recovery retains that VM's
+resource reservation as `Stopping` when the stop cannot be confirmed, and
+continues restoring unrelated records. A failed record confirmed inactive stays
+`Failed` and holds no reservation.
+
+Files: `src/qemu/backend.rs`, `src/manager.rs`,
+`tests/qemu_backend_contract.rs`, `tests/persistence_contract.rs`,
+`README.md`, `docs/architecture.md`, and this record.
+
+RED/GREEN: the regression test first reproduced `LivenessUnknown` after a
+configuration failure that occurred before QEMU spawn. The backend now tracks a
+confirmed pre-spawn no-process result, clears it when a spawn succeeds, and the
+test passes. Recovery tests prove an unknown failed VM remains reserved without
+blocking another VM's recovery. Full `cargo test --offline`,
+`cargo fmt --all -- --check`, and
+`cargo clippy --offline --all-targets -- -D warnings` passed.
+
+Limits: a detached QEMU process after manager restart still lacks persisted
+positive process-exit identity. If its QMP endpoint stays unreachable, the VM
+remains `Stopping` with resources reserved and needs an operator or a later
+successful stop retry. No real Talos guest or host-restart scenario was run.
+Not committed.
+
+## Detached exit from a persisted process identity (2026-12-30)
+
+Contract: after a manager restart, a detached QEMU whose QMP is gone is a confirmed
+exit only when its launch record proves it, including after PID reuse or a reboot.
+Anything inconclusive stays `LivenessUnknown`. The manager store format is unchanged.
+
+Files: `src/qemu/process_identity.rs` (new), `src/qemu/backend.rs`, `src/qemu/mod.rs`,
+`tests/qemu_backend_contract.rs`, `tests/authorized_recovery_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: with a stub that recorded nothing, the new identity and detached-exit tests
+failed. GREEN: the full suite passed with
+`FOLE_QEMU_BINARY=/usr/bin/qemu-system-x86_64`. Removing each of 13 guards in turn made
+a test fail, after one missing test was added. A stress run then failed rarely: the
+evidence was read twice, and a process that exited in between made a successful stop
+return `LivenessUnknown`. It is now read once.
+
+Contract changes: three tests expected a detached stop or a restarted failed VM to stay
+unconfirmed. They now expect confirmation, and cover the old result with the record
+removed.
+
+Limits: `docs/architecture.md` phase 4 lists them. PID reuse and reboot were simulated by
+editing the record or a fake `/proc`, not forced on a real host. Not committed.
+
+### Follow-up — include stale failed VMs in device preemption
+
+A due host demand previously skipped every VM recorded as `Failed`. That state
+can be stale while QEMU is still using the assigned GPU. The manager now passes
+all non-`Stopped` matching VMs to `stop_immediately`. That operation skips a
+`Failed` VM only after the backend confirms it exited, and attempts a stop when
+liveness is live or unknown. Only an independent provider confirmation can make
+the GPU host-ready.
+
+RED: two fake-backend regressions first created a `Failed` record, then restored
+or obscured backend liveness. The live case failed because the manager left the
+state `Failed` instead of attempting the device-owner stop.
+
+GREEN: `cargo test --offline --locked --test manager_preemption_contract`
+passed all 38 tests, including live, unknown, and confirmed-exited `Failed`
+VMs. `cargo fmt --check`, `cargo clippy --offline --locked --all-targets -- -D
+warnings`, and `git diff --check` pass. No physical GPU or driver transition was
+tested.
+
+## Refused start does not stop a live guest (2026-12-31)
+
+Contract: a backend may prove that a requested start was refused before it
+created a process. The manager must release the new reservation and return the
+VM to `Stopped` without stopping the process already using that identity.
+Backends that cannot make this distinction retain the conservative
+`MayHaveStarted` liveness and cleanup path.
+
+Files: `src/manager.rs`, `src/qemu/backend.rs`,
+`tests/manager_contract.rs`, `README.md`, `docs/architecture.md`, and `.aicp`.
+
+RED/GREEN: the contract test first failed to compile because the typed start
+outcome was absent. `BackendStartError` and the default-compatible
+`VmBackend::start_outcome` were added. The manager now distinguishes a confirmed
+refusal, and QEMU marks its live-process refusal as `Refused`. The focused test
+passes.
+
+Limits: the regression is covered with a fake backend. A real second manager
+attempting the same live QEMU identity has not yet been verified end to end.
+No host restart, live GPU, owner Linux, or Talos guest was used. Not committed.
+
+## An unconfigured stopped guest does not block configured storage validation (2026-12-31)
+
+Contract: global exact-storage alias checks cover every VM with QEMU launch data.
+A stopped guest whose launch data is not installed cannot start, but its dormant
+attachment metadata does not prevent another configured guest from starting.
+Adding launch data brings its volumes into cross-VM alias checks.
+
+Files: `src/qemu/backend.rs`, `tests/qemu_backend_contract.rs`, `README.md`,
+`docs/architecture.md`, and `.aicp`.
+
+RED/GREEN: a new contract test first failed because the configured owner VM's
+validation returned `UnknownVm` for an unconfigured Talos VM. Global validation
+now skips only that VM. Per-VM start validation still requires its launch
+configuration, and a configured hard-link alias regression remains refused.
+
+Limits: the regression uses a synthetic path and backend configuration. It does
+not prove host-level disk ownership, partition-range overlap detection, a booted
+owner Linux, or a running Talos guest. Not committed.
+
+## Desktop passthrough lifecycle (2026-12-31)
+
+Contract: a desktop VM configured with a display group and evdev inputs survives stop,
+start, and manager restart. `stop` of an owned QEMU process that holds inputs does not
+leave it alive: a failed powerdown request keeps the grace period, then QMP `quit` and a
+kill follow. A failed start includes the beginning of QEMU's standard error, and
+`QemuBackend::with_start_timeout` replaces the fixed 5 second wait for QMP. VMs without
+inputs keep the earlier stop behavior.
+
+Files: `src/qemu/backend.rs`, `tests/qemu_desktop_passthrough_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: against an inert `with_start_timeout`, six of seven new contract tests failed on
+assertions. The seventh guards the unchanged stop of a VM without inputs. GREEN: all
+435 tests pass, both without QEMU variables and with `FOLE_QEMU_BINARY` set. The manager
+lifecycle test was added with the implementation; it fails when the kill is removed.
+
+Limits: the display inventory and the stopped process were synthetic. Real QEMU 11.1.4
+only showed its error for a missing input device. No physical GPU, input device, or grab
+was used. A reattached process that ignores QMP cannot be killed. Not committed.
+
+## Desktop device reservation next to a headless VM (2026-12-31)
+
+Contract: `HypervisorManager::reserve_devices` claims a stopped VM's whole configured
+device set or nothing. `release_devices` frees it only when the VM is `Stopped` and the
+backend confirms the exit. Meanwhile a headless VM cannot configure, reserve, or start
+with any of the devices, through this manager or another one on the same ledger.
+
+Files: `src/manager.rs`, `tests/desktop_ownership_contract.rs`, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: against inert stubs all nine contract tests failed on missing behavior. GREEN: they
+pass after implementation, and so does the full suite.
+
+Limits: the backend was a fake. `QemuBackend` refuses evdev inputs as device assignments,
+so the ledger does not cover them with QEMU. The ledger is in memory, and Urupema OS does
+not use it yet. No physical GPU, input, driver, or Talos guest was used. Not committed.
+
+## Device profiles keep host devices from headless VMs (2026-12-31)
+
+Contract: each VM has a saved `DeviceProfile`. `Headless`, the default, refuses displays,
+inputs, physical PCI functions, and unclassified devices when they are attached or
+reserved and at every start, whatever the ledger grants. `OwnerDesktop` permits them. A
+refused start has no backend, admission, reservation, or store effect. Classes come from
+the backend's launch configuration, so evdev inputs are covered and names are not used.
+
+Files: `src/device_policy.rs`, `src/manager.rs`, `src/persistence.rs`, `src/file_store.rs`,
+`src/qemu/backend.rs`, `src/lib.rs`, `tests/device_policy_contract.rs`, older tests whose
+VMs own devices, `README.md`, `docs/architecture.md`, `.aicp`, and this record.
+
+RED: against an inert policy, 14 of 21 new policy tests and seven persistence tests failed
+on assertions. GREEN: all 473 tests pass, both without QEMU variables and with
+`FOLE_QEMU_BINARY` set.
+
+Limits: consumers must call `set_device_profile` for desktop VMs, including those saved by
+an earlier version, and earlier versions cannot read the new state format v6. Recovery
+keeps a running VM without applying the profile. Direct backend calls bypass it. No
+physical GPU, input, or Talos guest was used. Not committed.
+
+## QEMU processes belong to one VM and owner (2026-12-31)
+
+Contract: every launch is named `fole:[owner:]vm-<id>`. A backend adopts a process only if
+it reports that name, so separate managers for the desktop VM and Talos VMs cannot stop
+or replace each other's process through an equal VM ID or a misplaced socket. The result
+is `ForeignProcess`, and a start over it is refused before launch.
+
+Files: `src/qemu/qmp.rs`, `src/qemu/backend.rs`, `tests/qemu_process_ownership_contract.rs`,
+fake QMP peers and exact launch arguments in older tests, `README.md`,
+`docs/architecture.md`, `.aicp`, and this record.
+
+RED: against an inert stub, four of five new tests failed on assertions; with real QEMU, a
+second backend adopted the other VM's process. GREEN: all 478 tests pass, both without
+QEMU variables and with `FOLE_QEMU_BINARY` set.
+
+Limits: consumers must call `with_owner`; without it only the VM ID is compared, and
+unnamed processes of earlier versions are accepted. The process record carries no owner,
+so each manager still needs its own runtime directory. The name does not authenticate a
+hostile process. No Talos guest was used. Not committed.
+
+## Several displays and a start timeout that holds (2026-12-31)
+
+Contract: `QemuDesktopPassthroughConfig::displays` hands every listed display group to one
+desktop VM. No group, a group without a live display function, a function listed twice, or
+one configured for another VM is refused before launch. `with_start_timeout` also bounds a
+QEMU that listens but does not greet yet, which is what QEMU does while it pins memory.
+
+Files: `src/qemu/mod.rs`, `src/qemu/vfio.rs`, `src/qemu/qmp.rs`, `src/qemu/backend.rs`,
+`tests/qemu_desktop_passthrough_contract.rs`, `tests/device_policy_contract.rs`,
+`README.md`, `docs/architecture.md`, `.aicp`, and this record.
+
+RED: a start limited to 300 ms took 2.1 s, and a peer that accepted after 2.5 s found its
+first connection closed. With QEMU's short queue, later connects could block without a
+limit. With several groups accepted but only the first one checked, three display tests
+failed on assertions. GREEN: all 484 tests pass with `FOLE_QEMU_BINARY` set.
+
+Limits: `display` and `plan_vfio_display_group` were never committed, so their replacement
+breaks no released API. The inventory and peers were synthetic. No physical GPU, monitor,
+or input device was used.

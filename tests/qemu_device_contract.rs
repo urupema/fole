@@ -678,12 +678,14 @@ fn unrelated_event_traffic_cannot_extend_the_unplug_deadline() {
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream.write_all(b"{\"QMP\": {}}\r\n").unwrap();
-        let mut request = String::new();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        reader.read_line(&mut request).unwrap();
-        let id = request.rsplit_once("\"id\":\"").unwrap().1;
-        let reply = RETURN.replace("$ID", id.split('"').next().unwrap());
-        stream.write_all(reply.as_bytes()).unwrap();
+        let requests = BufReader::new(stream.try_clone().unwrap()).lines();
+        // `qmp_capabilities` and `query-name`.
+        for request in requests.take(2) {
+            let request = request.unwrap();
+            let id = request.rsplit_once("\"id\":\"").unwrap().1;
+            let reply = RETURN.replace("$ID", id.split('"').next().unwrap());
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
         while stream.write_all(noise.as_bytes()).is_ok() {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -985,6 +987,10 @@ fn start_real_vm_with_executable(
     };
     let manager = &mut vm.manager;
     manager.register(VM, RESOURCES).unwrap();
+    // The model can be a GPU, which a headless VM may not use.
+    manager
+        .set_device_profile(VM, fole::device_policy::DeviceProfile::OwnerDesktop)
+        .unwrap();
     manager
         .attach_storage(
             VM,

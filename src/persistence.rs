@@ -3,6 +3,7 @@
 use crate::{
     capabilities::IsolationProfile,
     device::{validate_device_assignments, DeviceAssignment},
+    device_policy::DeviceProfile,
     lifecycle::VmState,
     network::{validate_network_attachments, NetworkAttachment},
     storage::{validate_storage_attachments, StorageAttachment},
@@ -26,6 +27,8 @@ pub struct VmSnapshot {
     pub network_attachments: Vec<NetworkAttachment>,
     /// Stable device identities assigned to guest-visible device IDs.
     pub device_assignments: Vec<DeviceAssignment>,
+    /// Classes of host device the VM may use.
+    pub device_profile: DeviceProfile,
 }
 
 /// Durable registrations owned by one manager instance.

@@ -13,6 +13,7 @@ use crate::{
         validate_device_assignments, DeviceAssignment, DeviceAssignmentError,
         DeviceAssignmentLedger, PreemptionAction, PreemptionError,
     },
+    device_policy::{DeviceClass, DeviceProfile},
     lifecycle::{transition, LifecycleError, VmEvent, VmState},
     network::{validate_network_attachments, NetworkAttachment, NetworkAttachmentError},
     persistence::{ManagerSnapshot, ManagerStore, StoreError, VmSnapshot},
@@ -23,9 +24,11 @@ use crate::{
 
 /// Backend operations required to start and stop a managed VM.
 ///
-/// Implementations own hypervisor-specific effects. If start returns an error,
-/// it must have removed any partially created VM before returning. If stop
-/// returns an error, the VM may still be active and its resources remain reserved.
+/// Implementations own hypervisor-specific effects. A failed start is
+/// conservative by default because it may have created a process. Backends that
+/// can prove a refusal happened before process creation should override
+/// [`VmBackend::start_outcome`]. If stop returns an error, the VM may still be
+/// active and its resources remain reserved.
 pub trait VmBackend {
     /// Checks whether this backend can safely provide the requested isolation.
     ///
@@ -85,6 +88,21 @@ pub trait VmBackend {
             Err("backend does not declare device assignment support".into())
         }
     }
+    /// Classifies one device assignment by what this backend would attach for it.
+    ///
+    /// Return [`DeviceClass::Unclassified`], the default, for anything that the
+    /// backend cannot identify. [`DeviceProfile::Headless`] refuses that class.
+    fn device_class(&self, _vm_id: u64, _assignment: &DeviceAssignment) -> DeviceClass {
+        DeviceClass::Unclassified
+    }
+    /// Classifies every host device that the next start of this VM would use.
+    ///
+    /// Backends must override this if their own launch configuration can add a host
+    /// device that is not a [`DeviceAssignment`], and wrappers must forward it.
+    /// Otherwise the manager cannot apply the VM's [`DeviceProfile`] to that device.
+    fn launch_device_classes(&self, _vm_id: u64) -> Vec<DeviceClass> {
+        Vec::new()
+    }
     /// Validates persisted device configuration without requiring current host state.
     ///
     /// Recovery uses this check to decide whether a VM that is already running
@@ -108,6 +126,21 @@ pub trait VmBackend {
         networks: &[NetworkAttachment],
         devices: &[DeviceAssignment],
     ) -> Result<(), String>;
+    /// Starts a VM while distinguishing a refusal that created no process from
+    /// a failure that may have left a process behind. Backends that cannot make
+    /// this distinction keep the conservative legacy behavior.
+    fn start_outcome(
+        &mut self,
+        vm_id: u64,
+        config: VmConfig,
+        profile: IsolationProfile,
+        storage: &[StorageAttachment],
+        networks: &[NetworkAttachment],
+        devices: &[DeviceAssignment],
+    ) -> Result<(), BackendStartError> {
+        self.start(vm_id, config, profile, storage, networks, devices)
+            .map_err(BackendStartError::MayHaveStarted)
+    }
     /// Requests shutdown and returns success only after the backend is inactive.
     fn stop(&mut self, vm_id: u64) -> Result<(), String>;
     /// Stops a VM without allowing the guest's normal shutdown grace period.
@@ -119,6 +152,17 @@ pub trait VmBackend {
     /// `Ok(false)` confirms an exit and lets the manager release resources.
     /// Return an error when the backend cannot tell.
     fn check_running(&mut self, vm_id: u64) -> Result<bool, String>;
+}
+
+/// Describes what a backend error proves about a failed start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendStartError {
+    /// The backend refused before creating a process. The manager must not stop
+    /// a process that was already present under the same VM identity.
+    Refused(String),
+    /// A launch may have created a process, so liveness must be checked and
+    /// cleanup attempted before resources can be released.
+    MayHaveStarted(String),
 }
 
 /// Consumer-defined gate evaluated before a VM start reserves resources or
@@ -152,6 +196,8 @@ pub enum HypervisorError {
     SecurityProfile(String),
     /// The backend operation failed.
     Backend(String),
+    /// The backend reports that a VM recorded as failed or stopped is still running.
+    StillRunning { vm_id: u64 },
     /// Persisted manager state could not be read or written.
     Store(String),
     /// Storage attachment identities or roles are invalid.
@@ -183,7 +229,9 @@ pub enum HypervisorError {
     DevicePreemption(PreemptionError),
     /// The backend cannot provide the requested device assignments.
     DeviceBackend(String),
-    /// Device configuration can only change while a VM is stopped.
+    /// The VM's [`DeviceProfile`] does not permit this class of host device.
+    DeviceClassForbidden { vm_id: u64, class: DeviceClass },
+    /// Device configuration and reservations can only change while a VM is stopped.
     DeviceBusy { vm_id: u64, state: VmState },
     /// The VM does not have the requested device attached.
     UnknownDeviceAssignment { vm_id: u64, device_id: String },
@@ -306,6 +354,7 @@ struct ManagedVm {
     storage_attachments: Vec<StorageAttachment>,
     network_attachments: Vec<NetworkAttachment>,
     device_assignments: Vec<DeviceAssignment>,
+    device_profile: DeviceProfile,
 }
 
 impl ManagedVm {
@@ -317,6 +366,7 @@ impl ManagedVm {
             storage_attachments: persisted.storage_attachments.clone(),
             network_attachments: persisted.network_attachments.clone(),
             device_assignments: persisted.device_assignments.clone(),
+            device_profile: persisted.device_profile,
         }
     }
 }
@@ -348,8 +398,9 @@ impl<B: VmBackend> HypervisorManager<B> {
     /// device assignments.
     ///
     /// Such a start then requires every assigned device to be known, Ready, owned
-    /// by that VM, and free of host demands. The manager never assigns or releases
-    /// devices, and a VM stop or a confirmed QEMU unplug does not confirm
+    /// by that VM, and free of host demands. The manager assigns and releases devices
+    /// only in [`Self::reserve_devices`] and [`Self::release_devices`], never as part
+    /// of a start or stop. A VM stop or a confirmed QEMU unplug does not confirm
     /// quiescence. VMs without device assignments are not gated. Outstanding
     /// demands are enforced only by [`Self::enforce_host_demand`].
     ///
@@ -487,11 +538,14 @@ impl<B: VmBackend> HypervisorManager<B> {
 
         // Nothing in this loop may return early: a later VM could be unauthorized.
         for persisted in &snapshot.vms {
-            let state = if matches!(persisted.state, VmState::Stopped | VmState::Failed) {
-                persisted.state
+            let state = if persisted.state == VmState::Stopped {
+                VmState::Stopped
             } else {
-                let (state, failure) =
-                    self.recover_active_vm(persisted, controller, credential_invalidator);
+                let (state, failure) = if persisted.state == VmState::Failed {
+                    self.recover_failed_vm(persisted, controller, credential_invalidator)
+                } else {
+                    self.recover_active_vm(persisted, controller, credential_invalidator)
+                };
                 if failure != AuthorizedRecoveryFailure::default() {
                     failures.insert(persisted.vm_id, failure);
                 }
@@ -559,6 +613,41 @@ impl<B: VmBackend> HypervisorManager<B> {
         (state, failure)
     }
 
+    /// Rechecks failed records because a backend start error or previous state
+    /// loss may have left a live process behind. A failed record is never proof
+    /// that the VM exited. Revoked credentials are invalidated even if it did.
+    fn recover_failed_vm(
+        &mut self,
+        persisted: &VmSnapshot,
+        controller: &mut dyn RuntimeAuthorizationController,
+        credential_invalidator: &mut dyn CredentialInvalidator,
+    ) -> (VmState, AuthorizedRecoveryFailure) {
+        let vm_id = persisted.vm_id;
+        let liveness = self.backend.check_running(vm_id);
+        let decision = controller.decision(vm_id);
+        let authorized = decision == Ok(AuthorizationDecision::Valid);
+        let mut failure = AuthorizedRecoveryFailure::default();
+        if decision == Ok(AuthorizationDecision::Revoked) {
+            failure.credential_invalidation = credential_invalidator.invalidate(vm_id).err();
+        }
+        failure.authorization_check = decision.err();
+
+        match liveness {
+            Ok(false) => (VmState::Failed, failure),
+            running => {
+                failure.liveness_check = running.err();
+                match self.backend.stop_immediately(vm_id) {
+                    Ok(()) if authorized => (VmState::Failed, failure),
+                    Ok(()) => (VmState::Stopped, failure),
+                    Err(error) => {
+                        failure.vm_shutdown = Some(error);
+                        (VmState::Stopping, failure)
+                    }
+                }
+            }
+        }
+    }
+
     fn recover(
         mut manager: Self,
         mut store: Box<dyn ManagerStore>,
@@ -572,7 +661,17 @@ impl<B: VmBackend> HypervisorManager<B> {
 
         for persisted in &snapshot.vms {
             let state = match persisted.state {
-                VmState::Stopped | VmState::Failed => persisted.state,
+                VmState::Stopped => VmState::Stopped,
+                VmState::Failed => match manager.backend.check_running(persisted.vm_id) {
+                    Ok(false) => VmState::Failed,
+                    Ok(true) | Err(_) => {
+                        if manager.backend.stop_immediately(persisted.vm_id).is_ok() {
+                            VmState::Failed
+                        } else {
+                            VmState::Stopping
+                        }
+                    }
+                },
                 VmState::Starting | VmState::Running => {
                     if manager
                         .backend
@@ -673,6 +772,7 @@ impl<B: VmBackend> HypervisorManager<B> {
                 storage_attachments: Vec::new(),
                 network_attachments: Vec::new(),
                 device_assignments: Vec::new(),
+                device_profile: DeviceProfile::default(),
             },
         );
         if let Err(error) = self.persist() {
@@ -872,6 +972,71 @@ impl<B: VmBackend> HypervisorManager<B> {
         Ok(())
     }
 
+    /// Returns the device profile of a registered VM.
+    pub fn device_profile(&self, vm_id: u64) -> Option<DeviceProfile> {
+        self.vms.get(&vm_id).map(|vm| vm.device_profile)
+    }
+
+    /// Sets which classes of host device a stopped VM may use, and saves it.
+    ///
+    /// A registered VM is [`DeviceProfile::Headless`] until this is called. The
+    /// profile is checked, whatever the device ledger says, when a device is added
+    /// to the configuration, when devices are reserved, and at every start before
+    /// any other backend or ledger check. A refusal returns
+    /// [`HypervisorError::DeviceClassForbidden`]. The start also covers host devices
+    /// that only the backend's launch configuration names.
+    ///
+    /// A profile that does not permit the VM's present devices is refused. Recovery
+    /// keeps a VM that is already running and leaves the check to its next start.
+    /// Only code that may grant host devices should call this method.
+    pub fn set_device_profile(
+        &mut self,
+        vm_id: u64,
+        profile: DeviceProfile,
+    ) -> Result<(), HypervisorError> {
+        let vm = self.stopped_vm(vm_id)?;
+        let previous = vm.device_profile;
+        self.check_device_classes(vm_id, profile, &vm.device_assignments)?;
+        self.check_launch_device_classes(vm_id, profile)?;
+        self.vms
+            .get_mut(&vm_id)
+            .expect("VM checked above")
+            .device_profile = profile;
+        if let Err(error) = self.persist() {
+            self.vms
+                .get_mut(&vm_id)
+                .expect("VM checked above")
+                .device_profile = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Checks assignments against a profile, using the backend's classification.
+    fn check_device_classes<'a>(
+        &self,
+        vm_id: u64,
+        profile: DeviceProfile,
+        assignments: impl IntoIterator<Item = &'a DeviceAssignment>,
+    ) -> Result<(), HypervisorError> {
+        permit_classes(
+            vm_id,
+            profile,
+            assignments
+                .into_iter()
+                .map(|assignment| self.backend.device_class(vm_id, assignment)),
+        )
+    }
+
+    /// Checks every host device of the backend's launch configuration.
+    fn check_launch_device_classes(
+        &self,
+        vm_id: u64,
+        profile: DeviceProfile,
+    ) -> Result<(), HypervisorError> {
+        permit_classes(vm_id, profile, self.backend.launch_device_classes(vm_id))
+    }
+
     /// Adds one device assignment to a stopped VM and persists the metadata.
     pub fn attach_device(
         &mut self,
@@ -917,6 +1082,10 @@ impl<B: VmBackend> HypervisorManager<B> {
 
     /// Atomically replaces all device assignment metadata for a stopped VM.
     /// Actual host assignment remains a backend responsibility.
+    ///
+    /// Each added device must be of a class that the VM's [`DeviceProfile`] permits,
+    /// even if it is free. Configure the backend first, because it classifies the
+    /// device. Devices can always be removed.
     pub fn set_device_assignments(
         &mut self,
         vm_id: u64,
@@ -947,6 +1116,13 @@ impl<B: VmBackend> HypervisorManager<B> {
                 });
             }
         }
+        self.check_device_classes(
+            vm_id,
+            vm.device_profile,
+            assignments
+                .iter()
+                .filter(|assignment| !vm.device_assignments.contains(assignment)),
+        )?;
         let previous = std::mem::replace(
             &mut self
                 .vms
@@ -965,7 +1141,98 @@ impl<B: VmBackend> HypervisorManager<B> {
         Ok(())
     }
 
+    /// Reserves every device configured for a stopped VM in the device ledger.
+    ///
+    /// The configured set from [`Self::set_device_assignments`] is claimed as a
+    /// whole. If any device is unknown, not Ready, owned by a VM, or demanded by the
+    /// host, [`HypervisorError::DeviceAssignment`] is returned and nothing is
+    /// claimed. A VM that already holds devices in the ledger is refused as well. A
+    /// VM without configured devices claims nothing.
+    ///
+    /// The reservation outlasts stops and failed starts until
+    /// [`Self::release_devices`]. Like the ledger, it is held in memory only and
+    /// changes no driver or device.
+    ///
+    /// Returns [`HypervisorError::DeviceBusy`] unless the VM is `Stopped`. The
+    /// caller must not hold the ledger lock.
+    pub fn reserve_devices(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
+        let vm = self.stopped_vm(vm_id)?;
+        self.check_device_classes(vm_id, vm.device_profile, &vm.device_assignments)?;
+        let devices = vm.device_assignments.clone();
+        self.lock_device_ledger()?
+            .assign(vm_id, devices)
+            .map_err(HypervisorError::DeviceAssignment)
+    }
+
+    /// Releases every device that the ledger records for a stopped VM.
+    ///
+    /// `Stopped` alone does not prove an exit, because a refused start also ends in
+    /// that state. The backend must therefore confirm that the VM is inactive.
+    /// [`HypervisorError::StillRunning`] or the backend's error is returned
+    /// otherwise, and the VM keeps its devices. A backend that cannot tell, such as
+    /// QEMU for a VM without a launch record, blocks the release.
+    ///
+    /// Returns [`HypervisorError::DeviceBusy`] in any other state. Clear a `Failed`
+    /// VM with [`Self::reset_failed`] first. The caller must not hold the ledger lock.
+    ///
+    /// The configured assignments are kept, so no other VM of this manager can be
+    /// configured with the devices until they are detached. A host demand stays in
+    /// force. A release does not show that a device was reset, returned to its host
+    /// driver, or is safe to reuse.
+    pub fn release_devices(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
+        self.stopped_vm(vm_id)?;
+        // Reported before the backend is asked, and the lock is not held meanwhile.
+        drop(self.lock_device_ledger()?);
+        if self
+            .backend
+            .check_running(vm_id)
+            .map_err(HypervisorError::Backend)?
+        {
+            return Err(HypervisorError::StillRunning { vm_id });
+        }
+        self.lock_device_ledger()?
+            .release(vm_id)
+            .map_err(HypervisorError::DeviceAssignment)?;
+        Ok(())
+    }
+
+    fn stopped_vm(&self, vm_id: u64) -> Result<&ManagedVm, HypervisorError> {
+        let vm = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?;
+        if vm.state != VmState::Stopped {
+            return Err(HypervisorError::DeviceBusy {
+                vm_id,
+                state: vm.state,
+            });
+        }
+        Ok(vm)
+    }
+
+    fn lock_device_ledger(
+        &self,
+    ) -> Result<MutexGuard<'_, DeviceAssignmentLedger>, HypervisorError> {
+        self.device_ledger
+            .as_deref()
+            .ok_or(HypervisorError::DeviceLedgerNotConfigured)?
+            .lock()
+            .map_err(|_| HypervisorError::DeviceLedgerPoisoned)
+    }
+
     /// Reserves resources and starts a registered VM.
+    ///
+    /// If the backend started the VM but its `Running` state cannot be saved, the VM
+    /// is stopped immediately, once, without a guest grace period:
+    ///
+    /// - A confirmed stop returns the [`HypervisorError::Store`] error. The VM is
+    ///   `Stopped`, its resources are released, and it can be started again.
+    /// - Otherwise [`HypervisorError::Backend`] says that the VM may still be running
+    ///   and includes both failures. The VM is `Stopping` and keeps its resources
+    ///   reserved. Retry with [`Self::stop_immediately`].
+    ///
+    /// While the store keeps failing, its last record of the VM stays `Starting`, so
+    /// recovery checks the backend for it.
     pub fn start(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
         let vm = self
             .vms
@@ -978,6 +1245,10 @@ impl<B: VmBackend> HypervisorManager<B> {
         let devices = vm.device_assignments.clone();
         let next =
             transition(vm.state, VmEvent::StartRequested).map_err(HypervisorError::Lifecycle)?;
+        // Repeated here because stored metadata and the backend's launch configuration
+        // can both change without going through `set_device_assignments`.
+        self.check_device_classes(vm_id, vm.device_profile, &devices)?;
+        self.check_launch_device_classes(vm_id, vm.device_profile)?;
         self.backend
             .validate_profile(profile)
             .map_err(HypervisorError::SecurityProfile)?;
@@ -1022,7 +1293,7 @@ impl<B: VmBackend> HypervisorManager<B> {
 
         let started = self
             .backend
-            .start(vm_id, config, profile, &storage, &networks, &devices);
+            .start_outcome(vm_id, config, profile, &storage, &networks, &devices);
         drop(device_guard);
         match started {
             Ok(()) => {
@@ -1030,15 +1301,109 @@ impl<B: VmBackend> HypervisorManager<B> {
                     transition(next, VmEvent::Started).map_err(HypervisorError::Lifecycle)?;
                 self.vms.get_mut(&vm_id).expect("VM checked above").state = running;
                 self.persist()
+                    .map_err(|error| self.roll_back_unsaved_start(vm_id, error))
             }
-            Err(error) => {
-                self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Failed;
+            Err(BackendStartError::Refused(error)) => {
+                self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Stopped;
                 self.resources
                     .release(vm_id)
                     .map_err(HypervisorError::Reservation)?;
                 self.persist()?;
                 Err(HypervisorError::Backend(error))
             }
+            Err(BackendStartError::MayHaveStarted(error)) => {
+                match self.backend.check_running(vm_id) {
+                    Ok(false) => {
+                        self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Failed;
+                        self.resources
+                            .release(vm_id)
+                            .map_err(HypervisorError::Reservation)?;
+                        self.persist()?;
+                        Err(HypervisorError::Backend(error))
+                    }
+                    Ok(true) => {
+                        // A failed launch may still have created a live process. Keep its
+                        // reservation and stop intent until the backend confirms exit.
+                        self.vms.get_mut(&vm_id).expect("VM checked above").state =
+                            VmState::Stopping;
+                        let intent_error = self.persist().err();
+                        match self.backend.stop_immediately(vm_id) {
+                            Ok(()) => {
+                                self.resources
+                                    .release(vm_id)
+                                    .map_err(HypervisorError::Reservation)?;
+                                self.vms.get_mut(&vm_id).expect("VM checked above").state =
+                                    VmState::Failed;
+                                self.persist()?;
+                                Err(HypervisorError::Backend(match intent_error {
+                                    Some(store_error) => format!(
+                                        "{error}; stop intent persistence failed: {store_error}"
+                                    ),
+                                    None => error,
+                                }))
+                            }
+                            Err(stop_error) => {
+                                let persist_error = self.persist().err();
+                                Err(HypervisorError::Backend(format!(
+                                    "{error}; immediate stop failed: {stop_error}{}",
+                                    persist_error.map_or_else(String::new, |store_error| {
+                                        format!("; stop state persistence failed: {store_error}")
+                                    })
+                                )))
+                            }
+                        }
+                    }
+                    Err(check_error) => {
+                        // Unknown liveness is not evidence that the process exited.
+                        self.vms.get_mut(&vm_id).expect("VM checked above").state =
+                            VmState::Stopping;
+                        let persist_error = self.persist().err();
+                        match self.backend.stop_immediately(vm_id) {
+                            Ok(()) => {
+                                self.resources
+                                    .release(vm_id)
+                                    .map_err(HypervisorError::Reservation)?;
+                                self.vms.get_mut(&vm_id).expect("VM checked above").state =
+                                    VmState::Failed;
+                                self.persist()?;
+                                Err(HypervisorError::Backend(format!(
+                                    "{error}; backend liveness check failed: {check_error}{}",
+                                    persist_error.map_or_else(String::new, |store_error| {
+                                        format!("; stop state persistence failed: {store_error}")
+                                    })
+                                )))
+                            }
+                            Err(stop_error) => {
+                                let final_persist_error = self.persist().err();
+                                Err(HypervisorError::Backend(format!(
+                                    "{error}; backend liveness check failed: {check_error}; immediate stop failed: {stop_error}{}{}",
+                                    persist_error.map_or_else(String::new, |store_error| {
+                                        format!("; stop intent persistence failed: {store_error}")
+                                    }),
+                                    final_persist_error.map_or_else(String::new, |store_error| {
+                                        format!("; stop state persistence failed: {store_error}")
+                                    })
+                                )))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stops a VM whose `Running` state could not be saved, because of `error`, and
+    /// returns the error that the start must report.
+    fn roll_back_unsaved_start(&mut self, vm_id: u64, error: HypervisorError) -> HypervisorError {
+        match self.stop_immediately(vm_id) {
+            // `Stopped` confirms the exit, even if saving that state failed as well.
+            Err(stop_error) if self.state(vm_id) != Some(VmState::Stopped) => {
+                HypervisorError::Backend(format!(
+                    "VM {vm_id} may still be running: its start could not be saved: {error}; \
+                     rollback failed: {stop_error}"
+                ))
+            }
+            _ => error,
         }
     }
 
@@ -1121,14 +1486,29 @@ impl<B: VmBackend> HypervisorManager<B> {
             .get(&vm_id)
             .ok_or(HypervisorError::UnknownVm { vm_id })?
             .state;
-        if matches!(state, VmState::Stopped | VmState::Failed) {
+        if state == VmState::Stopped {
             return Ok(());
         }
-        let intent_persistence_error = if state == VmState::Running {
+        let (failed_running, failed_liveness_error) = if state == VmState::Failed {
+            match self.backend.check_running(vm_id) {
+                Ok(false) => return Ok(()),
+                Ok(true) => (true, None),
+                Err(error) => (true, Some(error)),
+            }
+        } else {
+            (false, None)
+        };
+        let failed_reservation = if failed_running {
+            let config = self.vms.get(&vm_id).expect("VM checked above").config;
+            self.resources.reserve(vm_id, config).err()
+        } else {
+            None
+        };
+        let intent_persistence_error = if state == VmState::Running || failed_running {
             let stopping =
                 transition(state, VmEvent::StopRequested).map_err(HypervisorError::Lifecycle)?;
             self.vms.get_mut(&vm_id).expect("VM checked above").state = stopping;
-            self.persist().err()
+            self.persist().err().map(|error| error.to_string())
         } else if state != VmState::Stopping {
             return Err(HypervisorError::Lifecycle(
                 LifecycleError::InvalidTransition {
@@ -1141,19 +1521,77 @@ impl<B: VmBackend> HypervisorManager<B> {
         };
 
         if let Err(backend_error) = self.backend.stop_immediately(vm_id) {
-            let message = match intent_persistence_error {
-                Some(store_error) => {
-                    format!("{backend_error}; stop intent persistence also failed: {store_error}")
-                }
-                None => backend_error,
-            };
+            let mut message = backend_error;
+            if let Some(store_error) = intent_persistence_error {
+                message.push_str(&format!(
+                    "; stop intent persistence also failed: {store_error}"
+                ));
+            }
+            if let Some(liveness_error) = failed_liveness_error {
+                message.push_str(&format!(
+                    "; failed VM liveness check also failed: {liveness_error}"
+                ));
+            }
+            let message = failed_reservation.map_or(message.clone(), |reservation_error| {
+                format!(
+                    "{message}; failed VM resource reservation also failed: {reservation_error}"
+                )
+            });
             return Err(HypervisorError::Backend(message));
         }
-        self.resources
-            .release(vm_id)
-            .map_err(HypervisorError::Reservation)?;
+        if !failed_running || failed_reservation.is_none() {
+            self.resources
+                .release(vm_id)
+                .map_err(HypervisorError::Reservation)?;
+        }
         self.vms.get_mut(&vm_id).expect("VM checked above").state = VmState::Stopped;
-        self.persist()
+        self.persist().map_err(|error| {
+            if let Some(liveness_error) = failed_liveness_error {
+                HypervisorError::Backend(format!(
+                    "VM stopped but the failed VM liveness check errored: {liveness_error}; {error}"
+                ))
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Clears the failure of an inactive VM so that it can be started again.
+    ///
+    /// Use this after a guest powered off, its process exited, or a start failed.
+    /// The VM moves from `Failed` to `Stopped`, which is saved before this returns.
+    /// It is not started, and its configuration and attachments are unchanged.
+    ///
+    /// The backend must first confirm the exit. A live VM is refused with
+    /// [`HypervisorError::StillRunning`] and is not stopped. If the backend cannot
+    /// tell, its error is returned. After either refusal, or if the new state could
+    /// not be saved, the VM stays `Failed` and this can be called again. A VM in any
+    /// other state is rejected without contacting the backend.
+    ///
+    /// A reset grants no authorization. Every check of the next start still applies,
+    /// but only [`Self::start_authorized`] consults a runtime authorization
+    /// controller. A reset also does not confirm that assigned devices are quiesced.
+    pub fn reset_failed(&mut self, vm_id: u64) -> Result<(), HypervisorError> {
+        let state = self
+            .vms
+            .get(&vm_id)
+            .ok_or(HypervisorError::UnknownVm { vm_id })?
+            .state;
+        let next =
+            transition(state, VmEvent::ResetRequested).map_err(HypervisorError::Lifecycle)?;
+        if self
+            .backend
+            .check_running(vm_id)
+            .map_err(HypervisorError::Backend)?
+        {
+            return Err(HypervisorError::StillRunning { vm_id });
+        }
+        self.vms.get_mut(&vm_id).expect("VM checked above").state = next;
+        if let Err(error) = self.persist() {
+            self.vms.get_mut(&vm_id).expect("VM checked above").state = state;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Polls one host demand in the configured device ledger and immediately stops
@@ -1213,14 +1651,14 @@ impl<B: VmBackend> HypervisorManager<B> {
         if self
             .vms
             .get(&owner_vm_id)
-            .is_some_and(|vm| !matches!(vm.state, VmState::Stopped | VmState::Failed))
+            .is_some_and(|vm| vm.state != VmState::Stopped)
         {
             stop_vm_ids.push(owner_vm_id);
         }
 
         for (vm_id, vm) in &self.vms {
             if *vm_id != owner_vm_id
-                && !matches!(vm.state, VmState::Stopped | VmState::Failed)
+                && vm.state != VmState::Stopped
                 && vm
                     .device_assignments
                     .iter()
@@ -1271,7 +1709,11 @@ impl<B: VmBackend> HypervisorManager<B> {
 
         let vm_shutdown = match self.state(vm_id) {
             Some(VmState::Running | VmState::Stopping) => self.stop_immediately(vm_id).err(),
-            Some(VmState::Stopped | VmState::Failed) => None,
+            Some(VmState::Stopped) => None,
+            Some(VmState::Failed) => match self.backend.check_running(vm_id) {
+                Ok(false) => None,
+                Ok(true) | Err(_) => self.stop_immediately(vm_id).err(),
+            },
             Some(VmState::Starting) => Some(HypervisorError::Lifecycle(
                 LifecycleError::InvalidTransition {
                     state: VmState::Starting,
@@ -1311,7 +1753,11 @@ impl<B: VmBackend> HypervisorManager<B> {
                     Some(VmState::Running | VmState::Stopping) => {
                         self.stop_immediately(vm_id).err()
                     }
-                    Some(VmState::Stopped | VmState::Failed) | None => None,
+                    Some(VmState::Stopped) | None => None,
+                    Some(VmState::Failed) => match self.backend.check_running(vm_id) {
+                        Ok(false) => None,
+                        Ok(true) | Err(_) => self.stop_immediately(vm_id).err(),
+                    },
                     Some(VmState::Starting) => Some(HypervisorError::Lifecycle(
                         LifecycleError::InvalidTransition {
                             state: VmState::Starting,
@@ -1457,6 +1903,7 @@ impl<B: VmBackend> HypervisorManager<B> {
                     storage_attachments: vm.storage_attachments.clone(),
                     network_attachments: vm.network_attachments.clone(),
                     device_assignments: vm.device_assignments.clone(),
+                    device_profile: vm.device_profile,
                 })
                 .collect(),
         }
@@ -1468,6 +1915,17 @@ impl<B: VmBackend> HypervisorManager<B> {
             store.save(&snapshot).map_err(store_error)?;
         }
         Ok(())
+    }
+}
+
+fn permit_classes(
+    vm_id: u64,
+    profile: DeviceProfile,
+    classes: impl IntoIterator<Item = DeviceClass>,
+) -> Result<(), HypervisorError> {
+    match classes.into_iter().find(|class| !profile.permits(*class)) {
+        Some(class) => Err(HypervisorError::DeviceClassForbidden { vm_id, class }),
+        None => Ok(()),
     }
 }
 

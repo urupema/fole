@@ -878,7 +878,11 @@ mod linux {
             )
             .unwrap();
             let text = std::fs::read_to_string(&recorded).unwrap();
-            assert_eq!(text.lines().collect::<Vec<_>>(), expected);
+            let mut launched: Vec<_> = text.lines().collect();
+            // The backend adds the name that says whose process this is.
+            let name = launched.split_off(launched.len() - 2);
+            assert_eq!(name, ["-name", "guest=fole:vm-1"]);
+            assert_eq!(launched, expected);
             std::fs::remove_file(&recorded).unwrap();
         };
         // The setting outlives a start, and `None` restores the default firmware.
@@ -960,7 +964,11 @@ mod linux {
             )
             .unwrap();
             let text = std::fs::read_to_string(&recorded).unwrap();
-            assert_eq!(text.lines().collect::<Vec<_>>(), expected);
+            let mut launched: Vec<_> = text.lines().collect();
+            // The backend adds the name that says whose process this is.
+            let name = launched.split_off(launched.len() - 2);
+            assert_eq!(name, ["-name", "guest=fole:vm-1"]);
+            assert_eq!(launched, expected);
             std::fs::remove_file(&recorded).unwrap();
         };
         assert_launched_with(&mut backend, &[]);
@@ -1030,6 +1038,9 @@ mod linux {
 
         let mut manager = recover(keyboard_and_mouse());
         manager.register(1, RESOURCES).unwrap();
+        manager
+            .set_device_profile(1, fole::device_policy::DeviceProfile::OwnerDesktop)
+            .unwrap();
         drop(manager);
         let state = directory.join("manager.state");
         let stopped = std::fs::read(&state).unwrap();

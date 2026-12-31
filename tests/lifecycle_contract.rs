@@ -59,3 +59,39 @@ fn failed_vm_cannot_restart_without_reset() {
         })
     );
 }
+
+#[test]
+fn failed_live_or_uncertain_vm_can_enter_stopping() {
+    assert_eq!(
+        transition(VmState::Failed, VmEvent::StopRequested),
+        Ok(VmState::Stopping)
+    );
+}
+
+#[test]
+fn reset_makes_a_failed_vm_startable_again() {
+    let stopped = transition(VmState::Failed, VmEvent::ResetRequested);
+    assert_eq!(stopped, Ok(VmState::Stopped));
+    assert_eq!(
+        transition(VmState::Stopped, VmEvent::StartRequested),
+        Ok(VmState::Starting)
+    );
+}
+
+#[test]
+fn reset_is_rejected_unless_the_vm_failed() {
+    for state in [
+        VmState::Stopped,
+        VmState::Starting,
+        VmState::Running,
+        VmState::Stopping,
+    ] {
+        assert_eq!(
+            transition(state, VmEvent::ResetRequested),
+            Err(LifecycleError::InvalidTransition {
+                state,
+                event: VmEvent::ResetRequested
+            })
+        );
+    }
+}

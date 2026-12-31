@@ -5,6 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 use fole::{
     capabilities::IsolationProfile,
     device::{DeviceAssignment, DeviceAssignmentError},
+    device_policy::DeviceProfile,
     lifecycle::VmState,
     manager::{HypervisorError, HypervisorManager, VmBackend},
     network::NetworkAttachment,
@@ -105,6 +106,11 @@ fn manager(backend: Backend) -> HypervisorManager<Backend> {
             },
         )
         .unwrap();
+    for vm_id in [12, 13] {
+        manager
+            .set_device_profile(vm_id, DeviceProfile::OwnerDesktop)
+            .unwrap();
+    }
     manager
 }
 
@@ -222,6 +228,9 @@ fn persistence_failure_rolls_back_device_assignment_change() {
                 memory_mib: 512,
             },
         )
+        .unwrap();
+    manager
+        .set_device_profile(12, DeviceProfile::OwnerDesktop)
         .unwrap();
     manager
         .set_device_assignments(12, vec![assignment("gpu0", "display0")])

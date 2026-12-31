@@ -10,6 +10,7 @@ use std::{
 use crate::{
     capabilities::IsolationProfile,
     device::DeviceAssignment,
+    device_policy::DeviceProfile,
     lifecycle::VmState,
     network::NetworkAttachment,
     persistence::{ManagerSnapshot, ManagerStore, StoreError, VmSnapshot},
@@ -21,7 +22,8 @@ const FORMAT_HEADER_V1: &str = "fole-manager-state-v1";
 const FORMAT_HEADER_V2: &str = "fole-manager-state-v2";
 const FORMAT_HEADER_V3: &str = "fole-manager-state-v3";
 const FORMAT_HEADER_V4: &str = "fole-manager-state-v4";
-const FORMAT_HEADER: &str = "fole-manager-state-v5";
+const FORMAT_HEADER_V5: &str = "fole-manager-state-v5";
+const FORMAT_HEADER: &str = "fole-manager-state-v6";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Versioned local file store using atomic replacement and restrictive file permissions.
@@ -91,7 +93,9 @@ fn parse_snapshot(contents: &str) -> Result<ManagerSnapshot, StoreError> {
     let legacy_v2 = header == FORMAT_HEADER_V2;
     let legacy_v3 = header == FORMAT_HEADER_V3;
     let legacy_v4 = header == FORMAT_HEADER_V4;
-    if !legacy_v1 && !legacy_v2 && !legacy_v3 && !legacy_v4 && header != FORMAT_HEADER {
+    let legacy_v5 = header == FORMAT_HEADER_V5;
+    if !legacy_v1 && !legacy_v2 && !legacy_v3 && !legacy_v4 && !legacy_v5 && header != FORMAT_HEADER
+    {
         if header.starts_with("fole-manager-state-") {
             return Err(StoreError::UnsupportedVersion(header.to_owned()));
         }
@@ -118,8 +122,10 @@ fn parse_snapshot(contents: &str) -> Result<ManagerSnapshot, StoreError> {
             7
         } else if legacy_v4 {
             8
-        } else {
+        } else if legacy_v5 {
             9
+        } else {
+            10
         };
         if fields.len() != expected_fields || fields[0] != "vm" {
             return Err(StoreError::InvalidFormat {
@@ -184,6 +190,18 @@ fn parse_snapshot(contents: &str) -> Result<ManagerSnapshot, StoreError> {
         } else {
             Vec::new()
         };
+        // Older versions recorded no profile, so their VMs stay restricted until the
+        // consumer chooses one. Any devices are kept for that decision.
+        let device_profile = match fields.get(9) {
+            None | Some(&"headless") => DeviceProfile::Headless,
+            Some(&"owner-desktop") => DeviceProfile::OwnerDesktop,
+            Some(_) => {
+                return Err(StoreError::InvalidFormat {
+                    line: index + 2,
+                    reason: "unknown device profile".into(),
+                })
+            }
+        };
         vms.push(VmSnapshot {
             vm_id,
             config: VmConfig { vcpus, memory_mib },
@@ -192,6 +210,7 @@ fn parse_snapshot(contents: &str) -> Result<ManagerSnapshot, StoreError> {
             storage_attachments,
             network_attachments,
             device_assignments,
+            device_profile,
         });
     }
     let snapshot = ManagerSnapshot { vms };
@@ -375,7 +394,7 @@ fn write_and_replace(
     for vm in vms {
         writeln!(
             writer,
-            "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             vm.vm_id,
             vm.config.vcpus,
             vm.config.memory_mib,
@@ -383,7 +402,8 @@ fn write_and_replace(
             state_name(vm.state),
             encode_storage_attachments(&vm.storage_attachments),
             encode_network_attachments(&vm.network_attachments),
-            encode_device_assignments(&vm.device_assignments)
+            encode_device_assignments(&vm.device_assignments),
+            device_profile_name(vm.device_profile)
         )
         .map_err(|error| StoreError::Io(error.to_string()))?;
     }
@@ -423,5 +443,12 @@ fn profile_name(profile: IsolationProfile) -> &'static str {
     match profile {
         IsolationProfile::Standard => "standard",
         IsolationProfile::Confidential => "confidential",
+    }
+}
+
+fn device_profile_name(profile: DeviceProfile) -> &'static str {
+    match profile {
+        DeviceProfile::Headless => "headless",
+        DeviceProfile::OwnerDesktop => "owner-desktop",
     }
 }

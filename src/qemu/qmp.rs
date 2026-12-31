@@ -17,7 +17,23 @@ const MAX_JSON_DEPTH: usize = 64;
 #[derive(Debug)]
 pub(super) enum QmpConnectError {
     NotListening,
+    /// The peer was launched for another VM or owner.
+    Foreign,
     Other(String),
+}
+
+/// The name that QEMU was launched with, which says whom the process belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LaunchName {
+    pub(super) name: String,
+    /// Whether a peer without a name is refused as well.
+    pub(super) required: bool,
+}
+
+impl LaunchName {
+    fn matches(&self, reported: Option<&str>) -> bool {
+        reported.map_or(!self.required, |reported| reported == self.name)
+    }
 }
 
 #[derive(Debug)]
@@ -82,7 +98,21 @@ pub(super) struct QmpSession {
 }
 
 impl QmpSession {
-    pub(super) fn connect(path: &Path) -> Result<Self, QmpConnectError> {
+    /// Connects only to a QEMU that was launched as `expected`. Any other peer is
+    /// asked for its name and nothing else.
+    pub(super) fn connect(path: &Path, expected: &LaunchName) -> Result<Self, QmpConnectError> {
+        Self::connect_until(path, expected, Instant::now() + COMMAND_TIMEOUT)
+    }
+
+    /// Like [`Self::connect`], but waits for the greeting until `greeted_by`.
+    ///
+    /// QEMU listens before it sets up its devices and greets afterwards. It queues
+    /// few connections meanwhile, so retrying with new ones could block in `connect`.
+    pub(super) fn connect_until(
+        path: &Path,
+        expected: &LaunchName,
+        greeted_by: Instant,
+    ) -> Result<Self, QmpConnectError> {
         let stream = UnixStream::connect(path).map_err(|error| match error.kind() {
             ErrorKind::ConnectionRefused | ErrorKind::NotFound => QmpConnectError::NotListening,
             _ => QmpConnectError::Other(error.to_string()),
@@ -93,15 +123,19 @@ impl QmpSession {
             next_command: 1,
             deleted_devices: BTreeSet::new(),
         };
-        session
-            .negotiate()
+        let name = session
+            .negotiate(greeted_by)
+            .and_then(|()| session.query("query-name"))
             .map_err(|error| QmpConnectError::Other(error.to_string()))?;
+        if !expected.matches(name.as_deref()) {
+            return Err(QmpConnectError::Foreign);
+        }
         Ok(session)
     }
 
-    fn negotiate(&mut self) -> Result<(), QmpError> {
+    fn negotiate(&mut self, greeted_by: Instant) -> Result<(), QmpError> {
         self.stream.set_write_timeout(Some(COMMAND_TIMEOUT))?;
-        let greeting = self.read_line(Instant::now() + COMMAND_TIMEOUT)?;
+        let greeting = self.read_line(greeted_by)?;
         if !parse_object(&greeting)?.contains_key("QMP") {
             return Err(QmpError::Protocol("invalid QMP greeting".into()));
         }
@@ -110,11 +144,16 @@ impl QmpSession {
 
     /// Runs a command without arguments and waits for its own response.
     pub(super) fn execute(&mut self, command: &str) -> Result<(), QmpError> {
+        self.query(command).map(|_| ())
+    }
+
+    /// Like [`Self::execute`], and returns the `name` in the response, if any.
+    fn query(&mut self, command: &str) -> Result<Option<String>, QmpError> {
         let deadline = Instant::now() + COMMAND_TIMEOUT;
         let id = self.send(command, None)?;
         loop {
             match self.next_message(deadline)? {
-                Message::Return(reply) if reply.as_ref() == Some(&id) => return Ok(()),
+                Message::Return { reply, name } if reply.as_ref() == Some(&id) => return Ok(name),
                 Message::Error { reply, text } if answers(&reply, &id) => {
                     return Err(QmpError::Response(text))
                 }
@@ -135,7 +174,7 @@ impl QmpSession {
         let mut accepted = false;
         while !(accepted && self.deleted_devices.contains(device)) {
             match self.next_message(deadline)? {
-                Message::Return(reply) if reply.as_ref() == Some(&id) => accepted = true,
+                Message::Return { reply, .. } if reply.as_ref() == Some(&id) => accepted = true,
                 Message::Error { reply, text } if answers(&reply, &id) => {
                     // A removal still pending from an earlier request can finish
                     // first, which makes this request fail with DeviceNotFound.
@@ -239,8 +278,14 @@ fn encode_string(value: &str) -> String {
 }
 
 enum Message {
-    Return(Option<String>),
-    Error { reply: Option<String>, text: String },
+    Return {
+        reply: Option<String>,
+        name: Option<String>,
+    },
+    Error {
+        reply: Option<String>,
+        text: String,
+    },
     DeviceDeleted(String),
     UnplugRejected(String),
     Unrelated,
@@ -252,8 +297,12 @@ fn parse_message(line: String) -> Result<Message, QmpError> {
     if object.contains_key("error") {
         return Ok(Message::Error { reply, text: line });
     }
-    if object.contains_key("return") {
-        return Ok(Message::Return(reply));
+    if let Some(result) = object.remove("return") {
+        let name = match result {
+            Json::Object(mut result) => result.remove("name").and_then(Json::into_string),
+            _ => None,
+        };
+        return Ok(Message::Return { reply, name });
     }
     let event = object.remove("event").and_then(Json::into_string);
     // QEMU also reports internal child devices, which have a path but no ID.

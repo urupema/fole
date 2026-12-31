@@ -14,6 +14,7 @@ use fole::{
         DeviceAssignment, DeviceAssignmentError, DeviceAssignmentLedger, DeviceDescriptor,
         DeviceHealth, HostDemand, PreemptionAction, PreemptionError,
     },
+    device_policy::DeviceProfile,
     lifecycle::VmState,
     manager::{HypervisorError, HypervisorManager, VmAdmissionPolicy, VmBackend},
     network::NetworkAttachment,
@@ -77,6 +78,7 @@ struct Backend {
     immediate_stops: usize,
     fail_start: bool,
     fail_stop: bool,
+    fail_check: bool,
     /// Ledger that `start` and `stop_immediately` probe in place of another thread.
     probe: Option<SharedLedger>,
     demand_blocked_during_start: Option<bool>,
@@ -124,7 +126,11 @@ impl VmBackend for Backend {
     }
 
     fn check_running(&mut self, vm_id: u64) -> Result<bool, String> {
-        Ok(self.active.contains(&vm_id))
+        if self.fail_check {
+            Err("injected liveness failure".into())
+        } else {
+            Ok(self.active.contains(&vm_id))
+        }
     }
 }
 
@@ -273,6 +279,11 @@ fn rejected_ledgers() -> Vec<(&'static str, SharedLedger, HypervisorError)> {
 fn register_vms(manager: &mut HypervisorManager<Backend>) {
     manager.register(VM, REQUEST).unwrap();
     manager.register(OTHER_VM, REQUEST).unwrap();
+    for vm_id in [VM, OTHER_VM] {
+        manager
+            .set_device_profile(vm_id, DeviceProfile::OwnerDesktop)
+            .unwrap();
+    }
     manager
         .set_device_assignments(VM, vec![assignment("gpu0"), assignment("gpu1")])
         .unwrap();
@@ -295,6 +306,7 @@ fn persisted(state: VmState, devices: Vec<DeviceAssignment>) -> Store {
             storage_attachments: Vec::new(),
             network_attachments: Vec::new(),
             device_assignments: devices,
+            device_profile: DeviceProfile::OwnerDesktop,
         }],
     });
     store
@@ -1029,6 +1041,43 @@ fn due_host_demand_for_an_exited_vm_awaits_quiescence_without_a_stop() {
     );
 
     assert_eq!(manager.backend().immediate_stops, 0);
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+}
+
+#[test]
+fn due_host_demand_stops_a_failed_vm_if_its_process_is_still_running() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+    manager.backend_mut().active.clear();
+    assert_eq!(manager.reconcile(VM), Ok(VmState::Failed));
+    manager.backend_mut().active.insert(VM);
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+    assert_eq!(manager.backend().immediate_stops, 1);
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+}
+
+#[test]
+fn due_host_demand_attempts_to_stop_a_failed_vm_when_liveness_is_unknown() {
+    let (mut manager, ledger) = running_manager(Backend::default(), &Store::default());
+    let now = demand_with_grace(&ledger, "gpu0", Duration::ZERO).deadline;
+    manager.backend_mut().active.clear();
+    assert_eq!(manager.reconcile(VM), Ok(VmState::Failed));
+    manager.backend_mut().active.insert(VM);
+    manager.backend_mut().fail_check = true;
+
+    assert_eq!(
+        manager.enforce_host_demand("gpu0", now),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+
+    assert_eq!(manager.state(VM), Some(VmState::Stopped));
+    assert_eq!(manager.backend().immediate_stops, 1);
     assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
 }
 

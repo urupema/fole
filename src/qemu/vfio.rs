@@ -12,6 +12,10 @@ use crate::capabilities::{parse_pci_address, LinuxHostSnapshot, ProbeStatus};
 #[cfg(target_os = "linux")]
 const PCI_BASE_CLASS_BRIDGE: u32 = 0x06;
 
+/// VGA, XGA, 3D, and other display controllers.
+#[cfg(target_os = "linux")]
+const PCI_BASE_CLASS_DISPLAY: u32 = 0x03;
+
 /// One host PCI function and the identity it is expected to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QemuVfioFunctionConfig {
@@ -91,6 +95,8 @@ pub enum QemuVfioPlanError {
         /// Driver in the snapshot, if any.
         driver: Option<String>,
     },
+    /// No function of the group with this inventory identity is a display controller.
+    NoDisplayFunction(String),
 }
 
 impl std::fmt::Display for QemuVfioPlanError {
@@ -151,6 +157,34 @@ pub fn plan_vfio_groups(
     Ok(QemuVfioPlan {
         groups: planned.into_iter().map(|(_, group)| group).collect(),
     })
+}
+
+/// Plans IOMMU groups that must each contain a display controller, such as a GPU.
+///
+/// The rules of [`plan_vfio_groups`] apply. At least one function of every group must
+/// also report the PCI display controller base class in the snapshot. That includes VGA
+/// and 3D controllers. It does not show that the device has a video output, that a monitor
+/// is connected, or that the guest has a working driver.
+#[cfg(target_os = "linux")]
+pub fn plan_vfio_display_groups(
+    groups: &[QemuVfioGroupConfig],
+    snapshot: &LinuxHostSnapshot,
+) -> Result<QemuVfioPlan, QemuVfioPlanError> {
+    let plan = plan_vfio_groups(groups, snapshot)?;
+    let is_display = |function: &QemuVfioFunctionConfig| {
+        snapshot.pci_devices.iter().any(|device| {
+            device.bdf == function.bdf && device.class >> 16 == PCI_BASE_CLASS_DISPLAY
+        })
+    };
+    if let Some(group) = groups
+        .iter()
+        .find(|group| !group.functions.iter().any(is_display))
+    {
+        return Err(QemuVfioPlanError::NoDisplayFunction(
+            group.device_id.clone(),
+        ));
+    }
+    Ok(plan)
 }
 
 #[cfg(target_os = "linux")]

@@ -157,6 +157,26 @@ fn revocation_invalidates_credentials_before_stopping_the_vm() {
 }
 
 #[test]
+fn revocation_checks_a_failed_vm_before_treating_it_as_inactive() {
+    let (mut manager, events) = manager();
+    manager.backend_mut().active = false;
+    assert_eq!(manager.reconcile(17), Ok(VmState::Failed));
+    manager.backend_mut().active = true;
+    let mut invalidator = Invalidator {
+        events: Rc::clone(&events),
+        fail: false,
+    };
+
+    manager
+        .apply_authorization_decision(17, AuthorizationDecision::Revoked, &mut invalidator)
+        .unwrap();
+
+    assert_eq!(&*events.borrow(), &["invalidate", "stop-immediately"]);
+    assert!(!manager.backend().active);
+    assert_eq!(manager.state(17), Some(VmState::Stopped));
+}
+
+#[test]
 fn revocation_still_attempts_vm_stop_when_credential_invalidation_fails() {
     let (mut manager, events) = manager();
     let mut invalidator = Invalidator {
@@ -451,4 +471,58 @@ fn refused_authorized_start_does_not_stop_a_running_vm() {
     );
     assert!(events.borrow().is_empty());
     assert_eq!(manager.state(17), Some(VmState::Running));
+}
+
+#[test]
+fn reset_does_not_authorize_the_next_start() {
+    let (mut manager, _) = manager();
+    manager.backend_mut().active = false;
+    assert_eq!(manager.reconcile(17), Ok(VmState::Failed));
+    let mut controller = LeaseAuthorizationController::default();
+    controller.grant_for(17, Duration::from_secs(60)).unwrap();
+    controller.revoke(17);
+
+    manager.reset_failed(17).unwrap();
+
+    assert_eq!(
+        manager.start_authorized(17, &mut controller),
+        Err(AuthorizedStartError::Denied(AuthorizationDecision::Revoked))
+    );
+    assert_eq!(
+        manager.start_authorized(17, &mut LeaseAuthorizationController::default()),
+        Err(AuthorizedStartError::Denied(AuthorizationDecision::Expired))
+    );
+    assert_eq!(
+        manager.start_authorized(17, &mut FixedController(Err("unavailable".into()))),
+        Err(AuthorizedStartError::Controller("unavailable".into()))
+    );
+    assert_eq!(manager.backend().start_calls, [17], "only the first start");
+    assert_eq!(manager.state(17), Some(VmState::Stopped));
+
+    controller.grant_for(17, Duration::from_secs(60)).unwrap();
+    assert_eq!(manager.start_authorized(17, &mut controller), Ok(()));
+    assert_eq!(manager.state(17), Some(VmState::Running));
+}
+
+#[test]
+fn revocation_still_stops_a_vm_restarted_after_reset() {
+    let (mut manager, events) = manager();
+    manager.backend_mut().active = false;
+    assert_eq!(manager.reconcile(17), Ok(VmState::Failed));
+    manager.reset_failed(17).unwrap();
+    let mut controller = LeaseAuthorizationController::default();
+    controller.grant_for(17, Duration::from_secs(60)).unwrap();
+    manager.start_authorized(17, &mut controller).unwrap();
+    controller.revoke(17);
+    let mut invalidator = Invalidator {
+        events: Rc::clone(&events),
+        fail: false,
+    };
+
+    manager
+        .reconcile_authorization(17, &mut controller, &mut invalidator)
+        .unwrap();
+
+    assert_eq!(*events.borrow(), ["invalidate", "stop-immediately"]);
+    assert_eq!(manager.state(17), Some(VmState::Stopped));
 }

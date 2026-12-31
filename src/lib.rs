@@ -9,6 +9,7 @@
 pub mod authorization;
 pub mod capabilities;
 pub mod device;
+pub mod device_policy;
 pub mod file_store;
 pub mod lifecycle;
 pub mod manager;

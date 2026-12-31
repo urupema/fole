@@ -22,6 +22,8 @@ struct FakeBackend {
     fail_stop: Rc<Cell<bool>>,
     fail_immediate_stop: Rc<Cell<bool>>,
     fail_check: Rc<Cell<bool>>,
+    fail_start_after_launch: Rc<Cell<bool>>,
+    refuse_start_if_live: Rc<Cell<bool>>,
     active: Rc<RefCell<BTreeSet<u64>>>,
 }
 
@@ -46,11 +48,32 @@ impl VmBackend for FakeBackend {
         self.started.push(vm_id);
         self.started_profiles.push(profile);
         if self.fail_start.get() {
+            if self.fail_start_after_launch.get() {
+                self.active.borrow_mut().insert(vm_id);
+            }
             Err("start failed".into())
         } else {
             self.active.borrow_mut().insert(vm_id);
             Ok(())
         }
+    }
+
+    fn start_outcome(
+        &mut self,
+        vm_id: u64,
+        config: VmConfig,
+        profile: fole::capabilities::IsolationProfile,
+        storage: &[fole::storage::StorageAttachment],
+        networks: &[fole::network::NetworkAttachment],
+        devices: &[fole::device::DeviceAssignment],
+    ) -> Result<(), fole::manager::BackendStartError> {
+        if self.refuse_start_if_live.get() && self.active.borrow().contains(&vm_id) {
+            return Err(fole::manager::BackendStartError::Refused(
+                "QEMU is already running".into(),
+            ));
+        }
+        self.start(vm_id, config, profile, storage, networks, devices)
+            .map_err(fole::manager::BackendStartError::MayHaveStarted)
     }
 
     fn stop(&mut self, vm_id: u64) -> Result<(), String> {
@@ -111,6 +134,64 @@ fn start_failure_marks_vm_failed_and_releases_resources() {
     );
     assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Failed));
     assert_eq!(manager.resources().available(), config(8, 8192));
+}
+
+#[test]
+fn start_error_with_live_backend_keeps_resources_reserved_and_requires_stop() {
+    let backend = FakeBackend::default();
+    backend.fail_start.set(true);
+    backend.fail_start_after_launch.set(true);
+    backend.fail_immediate_stop.set(true);
+    let mut manager = manager(backend);
+    manager.register(7, config(2, 2048)).unwrap();
+
+    assert_eq!(
+        manager.start(7),
+        Err(HypervisorError::Backend(
+            "start failed; immediate stop failed: immediate stop failed".into()
+        ))
+    );
+
+    assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Stopping));
+    assert_eq!(manager.resources().available(), config(6, 6144));
+    assert!(manager.backend().active.borrow().contains(&7));
+}
+
+#[test]
+fn start_error_with_unknown_liveness_still_attempts_immediate_stop() {
+    let backend = FakeBackend::default();
+    backend.fail_start.set(true);
+    backend.fail_start_after_launch.set(true);
+    backend.fail_check.set(true);
+    let mut manager = manager(backend);
+    manager.register(7, config(2, 2048)).unwrap();
+
+    assert!(
+        matches!(manager.start(7), Err(HypervisorError::Backend(message))
+        if message.contains("liveness check failed: status query failed"))
+    );
+
+    assert!(!manager.backend().active.borrow().contains(&7));
+    assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Failed));
+    assert_eq!(manager.resources().available(), config(8, 8192));
+}
+
+#[test]
+fn refused_start_never_stops_a_guest_that_was_already_running() {
+    let backend = FakeBackend::default();
+    backend.active.borrow_mut().insert(7);
+    backend.refuse_start_if_live.set(true);
+    let mut manager = manager(backend);
+    manager.register(7, config(2, 2048)).unwrap();
+
+    assert_eq!(
+        manager.start(7),
+        Err(HypervisorError::Backend("QEMU is already running".into()))
+    );
+    assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Stopped));
+    assert_eq!(manager.resources().available(), config(8, 8192));
+    assert!(manager.backend().active.borrow().contains(&7));
+    assert!(manager.backend().stopped.is_empty());
 }
 
 #[test]
@@ -319,4 +400,138 @@ fn failed_immediate_stop_keeps_vm_stopping_and_resources_reserved() {
     );
     assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Stopping));
     assert_eq!(manager.resources().available(), config(6, 6144));
+}
+
+/// A manager whose VM 7 ran and then exited without a stop request.
+fn manager_with_exited_vm() -> HypervisorManager<FakeBackend> {
+    let backend = FakeBackend::default();
+    let active = Rc::clone(&backend.active);
+    let mut manager = manager(backend);
+    manager.register(7, config(2, 2048)).unwrap();
+    manager.start(7).unwrap();
+    active.borrow_mut().remove(&7);
+    assert_eq!(manager.reconcile(7), Ok(fole::lifecycle::VmState::Failed));
+    manager
+}
+
+#[test]
+fn reset_lets_an_exited_vm_start_again() {
+    let mut manager = manager_with_exited_vm();
+    assert!(matches!(
+        manager.start(7),
+        Err(HypervisorError::Lifecycle(_))
+    ));
+
+    assert_eq!(manager.reset_failed(7), Ok(()));
+
+    assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Stopped));
+    assert_eq!(manager.resources().available(), config(8, 8192));
+    assert_eq!(manager.backend().started, vec![7], "reset must not start");
+    manager.start(7).unwrap();
+    assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Running));
+    assert_eq!(manager.resources().available(), config(6, 6144));
+}
+
+#[test]
+fn reset_lets_a_vm_retry_after_a_failed_start() {
+    let backend = FakeBackend::default();
+    backend.fail_start.set(true);
+    let mut manager = manager(backend);
+    manager.register(7, config(2, 2048)).unwrap();
+    assert!(manager.start(7).is_err());
+    manager.backend().fail_start.set(false);
+
+    assert_eq!(manager.reset_failed(7), Ok(()));
+
+    assert_eq!(manager.start(7), Ok(()));
+}
+
+#[test]
+fn reset_is_refused_while_the_backend_reports_the_vm_running() {
+    let mut manager = manager_with_exited_vm();
+    manager.register(8, config(1, 1024)).unwrap();
+    manager.start(8).unwrap();
+    manager.backend().active.borrow_mut().insert(7);
+
+    assert_eq!(
+        manager.reset_failed(7),
+        Err(HypervisorError::StillRunning { vm_id: 7 })
+    );
+
+    assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Failed));
+    assert_eq!(manager.resources().available(), config(7, 7168));
+    assert!(manager.backend().active.borrow().contains(&7));
+    assert!(manager.backend().stopped.is_empty());
+}
+
+#[test]
+fn reset_is_refused_when_the_backend_cannot_confirm_the_exit() {
+    let mut manager = manager_with_exited_vm();
+    manager.backend().fail_check.set(true);
+
+    assert_eq!(
+        manager.reset_failed(7),
+        Err(HypervisorError::Backend("status query failed".into()))
+    );
+    assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Failed));
+
+    manager.backend().fail_check.set(false);
+    assert_eq!(manager.reset_failed(7), Ok(()));
+}
+
+#[test]
+fn reset_rejects_vms_that_did_not_fail_before_asking_the_backend() {
+    use fole::lifecycle::{LifecycleError, VmEvent, VmState};
+
+    let mut manager = manager(FakeBackend::default());
+    // Any backend query would surface as a `Backend` error instead.
+    manager.backend().fail_check.set(true);
+    let rejected = |state| {
+        Err(HypervisorError::Lifecycle(
+            LifecycleError::InvalidTransition {
+                state,
+                event: VmEvent::ResetRequested,
+            },
+        ))
+    };
+
+    assert_eq!(
+        manager.reset_failed(7),
+        Err(HypervisorError::UnknownVm { vm_id: 7 })
+    );
+    manager.register(7, config(2, 2048)).unwrap();
+    assert_eq!(manager.reset_failed(7), rejected(VmState::Stopped));
+    manager.start(7).unwrap();
+    assert_eq!(manager.reset_failed(7), rejected(VmState::Running));
+    manager.backend().fail_stop.set(true);
+    assert!(manager.stop(7).is_err());
+    assert_eq!(manager.reset_failed(7), rejected(VmState::Stopping));
+    assert_eq!(manager.resources().available(), config(6, 6144));
+}
+
+#[test]
+fn admission_policy_still_gates_a_start_after_reset() {
+    struct Reject;
+
+    impl fole::manager::VmAdmissionPolicy for Reject {
+        fn admit(
+            &mut self,
+            _vm_id: u64,
+            _config: VmConfig,
+            _profile: fole::capabilities::IsolationProfile,
+        ) -> Result<(), String> {
+            Err("not admitted".into())
+        }
+    }
+
+    let mut manager = manager_with_exited_vm();
+    manager.set_admission_policy(Some(Box::new(Reject)));
+    manager.reset_failed(7).unwrap();
+
+    assert_eq!(
+        manager.start(7),
+        Err(HypervisorError::Admission("not admitted".into()))
+    );
+    assert_eq!(manager.state(7), Some(fole::lifecycle::VmState::Stopped));
+    assert_eq!(manager.backend().started, vec![7]);
 }

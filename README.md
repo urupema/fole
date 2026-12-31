@@ -52,18 +52,42 @@ provide under phase 4.
 The QEMU adapter owns child processes, creates a private per-VM QMP socket,
 checks the QMP handshake, and starts headless guests. Normal stop first sends
 ACPI powerdown, waits for the configured grace period, then escalates to QMP
-quit. Immediate stop sends QMP `quit` without that grace period and kills an
-owned child if it remains alive after one second. A detached QEMU process that
+quit. If the VM has evdev inputs, an owned process that outlasts both is killed, so
+that the host gets its keyboard and mouse back. Immediate stop sends QMP `quit`
+without that grace period and kills an owned child if it remains alive after one
+second. A detached QEMU process that
 ignores QMP cannot be force-killed by this library. After a manager restart, the
-backend can reattach to a live QEMU and send it stop requests, but it cannot
-confirm that the process exited: a lost QMP session or a closed or missing
-socket is reported as `LivenessUnknown`. The VM then stays `Stopping` with its
-resources reserved, and the library has no way to resolve that state yet. See
+backend can reattach to a live QEMU and send it stop requests. It confirms that
+the process exited from an identity recorded at launch in the runtime directory,
+which is safe against PID reuse. A lost QMP session or a closed or missing socket
+alone is never taken as an exit. Without a usable record the result is
+`LivenessUnknown`, and the VM stays `Stopping` with its resources reserved until
+a later stop can be confirmed. A backend adopts only a QEMU process that was launched
+for the same VM ID and the same optional `QemuBackend::with_owner` name; anything else
+is reported as `ForeignProcess` and left alone. Give each manager its own owner name
+when, for example, a desktop VM and a Talos VM are managed separately. A plain manager recovery
+keeps an uncertain VM reserved and continues recovering other records. See
 [the architecture notes](docs/architecture.md) before relying on restarts. For
 processes it started itself, the manager can reconcile
 backend process exits, release reservations, and mark unexpected exits as
 failed. QEMU launch configuration supports multiple block devices and network
 interfaces, with TCG or KVM acceleration.
+
+A guest that powers off or exits without a stop request becomes `Failed` at the
+next `HypervisorManager::reconcile`. A failed backend start is checked for a live
+process before its resource reservation is released. If liveness is unknown, or
+an immediate stop cannot be confirmed, the VM stays `Stopping` and keeps its
+reservation for retry. Authorization enforcement and manager recovery also
+recheck persisted `Failed` records and stop any live process. Call `reset_failed`
+to make a confirmed inactive VM `Stopped`, then start it again. A reset starts
+nothing and grants no authorization, so restart with `start_authorized` where a
+lease is required.
+
+Backends that can prove a start was refused before process creation return
+`BackendStartError::Refused` from `start_outcome`. The manager releases only
+that start attempt's reservation and leaves an already-running process alone.
+Backends that cannot prove this use `MayHaveStarted`, retaining the conservative
+liveness check and cleanup behavior.
 
 ## Persistence and recovery
 
@@ -91,6 +115,12 @@ launch, adapters verify that their configured devices match the manager's
 attachment metadata. The QEMU adapter enforces the declared read-only mode and
 uses the boot role to select the guest boot device. Fole does not create or
 manage volume contents, snapshots, encryption keys, or host storage policy.
+
+Cross-VM path alias checks include only VMs that have QEMU launch configurations.
+An unconfigured stopped guest therefore does not prevent a configured owner guest
+from starting. That unconfigured guest cannot start until its own launch data is
+installed. Its storage aliases are checked as soon as the backend configuration
+exists.
 
 On Linux, a QEMU disk can also be an open descriptor that the manager process
 inherited from its launcher. Describe each one with a `QemuInheritedDiskConfig`
@@ -189,10 +219,45 @@ ledger, the manager does not check device readiness, ownership, or demands.
 
 The manager holds the ledger lock until the backend start returns, so a host
 demand waits for a start in progress. A poisoned lock rejects those starts. The
-manager never assigns, releases, or confirms devices.
+manager never confirms devices, and no start or stop assigns or releases them.
+
+Two explicit calls change ownership, for example to keep a visible desktop VM's
+display and inputs away from a separate headless VM:
+
+- `HypervisorManager::reserve_devices` claims every device configured for a stopped
+  VM, or none of them. Until release, no other VM can reserve one or start with it,
+  even from another manager that shares the ledger.
+- `HypervisorManager::release_devices` returns them after the VM is `Stopped` and the
+  backend confirms that it is inactive. With QEMU, a VM without a launch record cannot
+  be confirmed, so its release is refused.
+
+The configured assignments survive a release, so another VM of the same manager still
+cannot use the devices until they are detached. `QemuBackend` accepts only vhost-user
+devices and VFIO groups as assignments. It refuses to start a VM that also lists evdev
+inputs as assignments, so inputs set with `set_inputs` are not covered by the ledger.
+
+Ownership does not decide which VMs may have a device at all. That is the saved
+`DeviceProfile` of each VM, set with `HypervisorManager::set_device_profile` while the
+VM is stopped:
+
+- `Headless`, the default, permits only paravirtual devices that are neither displays
+  nor inputs. Displays, inputs, physical PCI functions, and devices that the backend
+  cannot classify are refused with `HypervisorError::DeviceClassForbidden`, even if they
+  are free or the ledger grants them.
+- `OwnerDesktop` permits every class. **A VM that uses such devices must be given this
+  profile before they are attached.**
+
+The manager checks the profile when a device is attached or reserved, and again at every
+start before anything is reserved, saved, or launched. The backend supplies the classes
+from its launch configuration, so names do not matter, and evdev inputs set with
+`set_inputs` are covered although they are not assignments. Configure the backend before
+attaching a device to a headless VM. VMs saved by an earlier version are restored as
+`Headless`. A running one is kept, but its next start needs the right profile.
 
 Call `HypervisorManager::enforce_host_demand` by a demand's deadline to stop the
-ledger owner and any other active registered VM whose metadata names the device.
+ledger owner and any other registered VM whose metadata names the device. A
+`Failed` state is not treated as proof of exit. The manager checks liveness and
+attempts a stop when the process is live or its status is unknown.
 Before the deadline it does nothing. Call it again after an error to retry a
 stop that did not complete. The manager has no timer. A stopped VM does not mean
 that the device is quiesced, so the host must still wait for the provider's
@@ -249,6 +314,23 @@ isolation, working reset, cleared device memory, or confidentiality. Contract
 tests use synthetic snapshots and verify the launch path with a live host probe.
 No physical device was passed through, and the recheck still has a race before
 QEMU opens it.
+
+To hand a host display and selected inputs to one desktop VM, pass a
+`QemuDesktopPassthroughConfig` to
+`QemuBackend::configure_vm_with_desktop_passthrough`. It holds one or more `displays`
+groups, for example one per GPU, and a list of `inputs`, which may be empty. A
+configuration without a display group is refused, and every start refuses to launch
+QEMU unless the live inventory shows a PCI display controller in each group. This keeps the host from losing its
+keyboard to a VM that has no display device. It does not show that a monitor is
+connected or that the guest drives it. `qemu::plan_vfio_display_groups` makes the
+same check without a backend. `set_inputs` and `QemuBindings::inputs` remain
+independent of any display when used on their own.
+
+A guest with a physical device can need more than the default 5 seconds to answer QMP,
+because QEMU first pins all guest memory. Raise the limit with
+`QemuBackend::with_start_timeout`. The limit also holds for a QEMU that already listens
+but has not answered yet. A failed start includes what QEMU wrote to standard
+error, such as an input device that it may not open.
 
 ## Basic use
 

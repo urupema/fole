@@ -191,6 +191,21 @@ pub struct QemuEvdevInputConfig {
     pub grab_all: bool,
 }
 
+/// Host display devices and the inputs that go with them, handed to one desktop VM.
+///
+/// QEMU grabs each input when it starts, whatever its `grab_all` value, so the host
+/// loses that keyboard or mouse. A configuration without a display group is therefore
+/// refused, and every start checks that each group contains a display controller.
+/// [`QemuBackend::configure_vm_with_desktop_passthrough`] uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuDesktopPassthroughConfig {
+    /// Whole IOMMU group of each display device, including functions such as its audio.
+    /// At least one is required.
+    pub displays: Vec<QemuVfioGroupConfig>,
+    /// Inputs selected for the VM. An empty list leaves all inputs with the host.
+    pub inputs: Vec<QemuEvdevInputConfig>,
+}
+
 /// Host display that QEMU opens for a guest, passed as its `-display` value.
 ///
 /// This selects a host interface only and adds no guest video device. The QEMU
@@ -1023,11 +1038,12 @@ fn validate_name(value: &str) -> Result<(), ()> {
 
 mod backend;
 mod inherited_disk;
+mod process_identity;
 mod qmp;
 mod vfio;
 pub use backend::{QemuBackend, QemuBackendError};
 use inherited_disk::validate_inherited_disks;
 pub use inherited_disk::{parse_inherited_disk_map, verify_inherited_disks};
 #[cfg(target_os = "linux")]
-pub use vfio::plan_vfio_groups;
+pub use vfio::{plan_vfio_display_groups, plan_vfio_groups};
 pub use vfio::{QemuVfioFunctionConfig, QemuVfioGroupConfig, QemuVfioPlan, QemuVfioPlanError};

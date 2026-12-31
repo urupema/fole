@@ -17,6 +17,7 @@ use fole::{
     },
     capabilities::IsolationProfile,
     device::{DeviceAssignment, DeviceAssignmentLedger},
+    device_policy::DeviceProfile,
     lifecycle::VmState,
     manager::{
         AuthorizedRecovery, AuthorizedRecoveryError, AuthorizedRecoveryFailure, HypervisorError,
@@ -59,6 +60,7 @@ impl Store {
                 storage_attachments: Vec::new(),
                 network_attachments: Vec::new(),
                 device_assignments: Vec::new(),
+                device_profile: DeviceProfile::Headless,
             })
             .collect();
         Self {
@@ -318,6 +320,19 @@ fn revocation_invalidates_credentials_of_a_vm_that_already_exited() {
 }
 
 #[test]
+fn revocation_checks_a_persisted_failed_vm_and_stops_it_if_it_is_live() {
+    let store = Store::with_vms(&[(1, VmState::Failed)]);
+    let mut controller = Controller::new([(1, Ok(AuthorizationDecision::Revoked))]);
+
+    let recovery = recover(Backend::running(&[1]), &store, &mut controller, false);
+
+    assert_eq!(events(&recovery.manager), ["invalidate 1", "stop 1"]);
+    assert!(recovery.manager.backend().active.is_empty());
+    assert_eq!(recovery.manager.state(1), Some(VmState::Stopped));
+    assert_eq!(store.state(1), VmState::Stopped);
+}
+
+#[test]
 fn controller_failure_stops_the_vm_and_later_vms_are_still_checked() {
     let store = Store::with_vms(&[(1, VmState::Running), (2, VmState::Running)]);
     let mut controller = Controller::new([
@@ -423,14 +438,13 @@ fn unknown_liveness_stops_even_an_authorized_vm_and_later_vms_are_still_checked(
 }
 
 #[test]
-fn inactive_records_do_not_consult_the_controller() {
-    let store = Store::with_vms(&[(1, VmState::Stopped), (2, VmState::Failed)]);
+fn stopped_records_do_not_consult_the_controller() {
+    let store = Store::with_vms(&[(1, VmState::Stopped)]);
 
     let recovery = recover(Backend::default(), &store, &mut Controller::new([]), false);
 
     assert!(recovery.failures.is_empty());
     assert_eq!(recovery.manager.state(1), Some(VmState::Stopped));
-    assert_eq!(recovery.manager.state(2), Some(VmState::Failed));
 }
 
 #[test]
@@ -546,9 +560,20 @@ fn empty_store_yields_an_empty_manager() {
     assert_eq!(recovery.manager.resources().available(), capacity(4));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn restart_without_a_lease_terminates_a_real_qemu_and_confirms_its_exit() {
+    restart_without_a_lease("recorded", true);
+}
+
 #[cfg(unix)]
 #[test]
-fn restart_without_a_lease_terminates_a_real_qemu_and_keeps_it_reserved() {
+fn restart_without_a_lease_keeps_a_real_qemu_reserved_when_its_exit_has_no_evidence() {
+    restart_without_a_lease("unrecorded", false);
+}
+
+#[cfg(unix)]
+fn restart_without_a_lease(name: &str, recorded: bool) {
     use fole::{
         file_store::FileManagerStore,
         qemu::{QemuAccelerator, QemuBackend, QemuLaunchConfig},
@@ -558,8 +583,10 @@ fn restart_without_a_lease_terminates_a_real_qemu_and_keeps_it_reserved() {
     let Some(executable) = std::env::var_os("FOLE_QEMU_BINARY").map(PathBuf::from) else {
         return;
     };
-    let directory =
-        std::env::temp_dir().join(format!("fole-authorized-recovery-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!(
+        "fole-authorized-recovery-{name}-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&directory).unwrap();
     let runtime = directory.join("runtime");
     let state_path = directory.join("manager.state");
@@ -586,6 +613,9 @@ fn restart_without_a_lease_terminates_a_real_qemu_and_keeps_it_reserved() {
     manager.register(81, VM_CONFIG).unwrap();
     manager.start(81).unwrap();
     drop(manager);
+    if !recorded {
+        let _ = std::fs::remove_file(runtime.join("vm-81/process"));
+    }
     let socket = runtime.join("vm-81/qmp.sock");
     assert!(UnixStream::connect(&socket).is_ok());
 
@@ -601,10 +631,16 @@ fn restart_without_a_lease_terminates_a_real_qemu_and_keeps_it_reserved() {
         )
         .unwrap_or_else(|error| panic!("{error}"));
 
-        // A detached exit has no positive evidence, so it is never assumed.
-        assert!(recovery.failures[&81].vm_shutdown.is_some());
-        assert_eq!(recovery.manager.state(81), Some(VmState::Stopping));
-        assert_eq!(recovery.manager.resources().available(), capacity(1));
+        if recorded {
+            assert!(recovery.failures.is_empty());
+            assert_eq!(recovery.manager.state(81), Some(VmState::Stopped));
+            assert_eq!(recovery.manager.resources().available(), capacity(2));
+        } else {
+            // Without positive evidence, a detached exit is never assumed.
+            assert!(recovery.failures[&81].vm_shutdown.is_some());
+            assert_eq!(recovery.manager.state(81), Some(VmState::Stopping));
+            assert_eq!(recovery.manager.resources().available(), capacity(1));
+        }
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while UnixStream::connect(&socket).is_ok() {
