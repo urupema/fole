@@ -162,7 +162,8 @@ pub enum PreemptionError {
     /// [`DeviceAssignmentLedger::reserve_idle_for_host`] instead.
     DeviceNotAssigned(String),
     /// A VM owns the device, so it is not idle. Use
-    /// [`DeviceAssignmentLedger::demand_for_host`] to preempt it.
+    /// [`DeviceAssignmentLedger::demand_for_host`] to preempt it. For a confirmation,
+    /// a VM that it does not cover owns the device: stop and release that VM first.
     DeviceAssigned {
         /// Stable inventory identity for the device.
         device_id: String,
@@ -738,6 +739,11 @@ impl DeviceAssignmentLedger {
     /// A guest checkpoint or VM exit alone is not sufficient grounds to call
     /// this. Confirming during the grace period avoids the forced stop.
     /// Repeating a matching confirmation has no further effect.
+    ///
+    /// Refused with [`PreemptionError::DeviceAssigned`] while a VM other than the
+    /// preempted one owns the device. That happens if a manager recovers a live VM
+    /// that was using it: stop and release that VM, and then have the adapter check
+    /// the device again.
     pub fn confirm_quiesced(
         &mut self,
         device_id: &str,
@@ -746,7 +752,11 @@ impl DeviceAssignmentLedger {
     ) -> Result<(), PreemptionError> {
         let record = self.host_demand_mut(device_id)?;
         record.check_identity(device_id, vm_id, demand_id)?;
-        record.phase = PreemptionPhase::HostReady;
+        // The preempted VM may still own it, but the confirmation covers no other VM.
+        if self.owner(device_id) != Some(vm_id) {
+            self.check_idle(device_id)?;
+        }
+        self.host_demand_mut(device_id)?.phase = PreemptionPhase::HostReady;
         Ok(())
     }
 

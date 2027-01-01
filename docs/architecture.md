@@ -775,6 +775,8 @@ a guest owns:
 4. `confirm_quiesced` must name the device, the VM, and the demand identity. Only
    a matching confirmation makes the host ready. Elapsed time, a stop request, and
    ledger release never do. An adapter may confirm early and avoid the stop.
+   If recovery recorded another live VM as the owner since, the confirmation is refused
+   with `DeviceAssigned` until that VM is stopped and released.
 5. `end_host_use` lifts the reservation. Until then the device cannot be
    assigned, even if its previous owner released it, except through
    `HypervisorManager::reserve_devices_from_host` or
@@ -988,8 +990,14 @@ UID without a role is refused, including root:
 | Role | Requests |
 | --- | --- |
 | `Launcher { vm_id }` | `reserve`, `release`, `abandon`, `lease`, `poll`, `checkpoint`, for that VM only |
-| `OwnerHost` | `demand`, `allow-takeover`, `end`, `status` |
+| `HostDemand` | `demand`, `status` |
+| `HostUse` | `end`, `allow-takeover`, `status` |
 | `Adapter` | `confirm`, `status` |
+
+`HostDemand` can take a device from a VM, but not give it back or to another VM, also not
+after the adapter confirmed it. It can still withdraw an unused takeover by demanding again.
+Roles add up: a UID with `HostDemand` and `HostUse` has the authority of both, and the policy
+does not refuse that. Give them to separate UIDs to keep them apart.
 
 One VM ID belongs to one UID. `BrokerClient` checks the listener's UID in the same way
 before it sends anything. The socket has mode 0666, so access depends on the policy. The
@@ -1064,16 +1072,36 @@ with `no-lease` if the VM has no lease.
 
    A VM that exited before the broker saw it is also given up with `abandon`, after the
    launcher reaped it. Poll soon after the start to avoid this.
-4. The host demands a device in one step, whether or not a VM owns it. The adapter can
-   confirm only after the lease is gone. This is stricter than the ledger, which accepts
-   an earlier confirmation.
-5. The host ends its use with `end`, which frees the device, or with `allow-takeover`, after
+4. The `HostDemand` peer demands a device in one step, whether or not a VM owns it. The
+   adapter can confirm only after the lease is gone. This is stricter than the ledger, which
+   accepts an earlier confirmation.
+5. The `HostUse` peer ends the host's use with `end`, which frees the device, or with `allow-takeover`, after
    which only the named VM can reserve it and `status` is `takeover-allowed`, no longer
    `host-ready`. Both assert that the host has stopped using the device.
 6. A new `demand` withdraws a takeover that was not used yet. If the device was confirmed
    already, it stays confirmed, but the demand gets a new identity, so that a late `end` or
    `allow-takeover` of the earlier use has no effect. The host must use the identity from the
    latest reply. Before the confirmation, a repeated demand keeps its identity.
+   A `HostUse` peer that did not send the demand reads the identity from `status`. It must do
+   so before it checks that the host stopped using the device, not after, so that a demand
+   made in between is not ended by mistake.
+
+**Confirmation and new reservations.** The `Broker` owns the order of the two: every request
+holds its one lock from the checks until the change is saved. `BrokerServer` and the adapter
+need no lock of their own.
+
+| State of the demanded device | `confirm` | `reserve` |
+| --- | --- | --- |
+| A VM has the lease | `vm-may-be-running` | The same VM can start a new attempt; `device-busy` for others |
+| Released, not confirmed (`awaiting-quiescence`) | Accepted | `host-reserved` for every VM |
+| Confirmed (`host-ready`) | Accepted again, no effect | `host-reserved` for every VM |
+| Takeover allowed by `HostUse` | Accepted again, no effect | Only the named VM |
+
+Thus no VM can get the device between its release and the confirmation, and a confirmation
+with the identity of an earlier demand is a `demand-mismatch`. The lock does not cover the
+adapter's own examination of the device. The adapter must start it only after `status` is
+`awaiting-quiescence`, and confirm the identity from that reply. An examination begun during
+`awaiting-vm` is not valid, because that VM can run again before it releases the device.
 
 **Failure.** Requests are decided one at a time, and each change is written, synced, and
 renamed into place before its reply.

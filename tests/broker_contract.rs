@@ -32,8 +32,9 @@ use fole::{
 // UIDs of the simulated peers for `Broker::handle`.
 const TRAINING: u32 = 2001;
 const DESKTOP: u32 = 2002;
-const HOST: u32 = 2003;
+const HOST_DEMAND: u32 = 2003;
 const ADAPTER: u32 = 2004;
+const HOST_USE: u32 = 2005;
 const TRAINING_VM: u64 = 1;
 const DESKTOP_VM: u64 = 2;
 
@@ -102,7 +103,8 @@ impl Host {
         for role in [
             Role::Launcher { vm_id: TRAINING_VM },
             Role::Launcher { vm_id: DESKTOP_VM },
-            Role::OwnerHost,
+            Role::HostDemand,
+            Role::HostUse,
             Role::Adapter,
         ] {
             policy = policy.allow(self.uid(), role).unwrap();
@@ -147,7 +149,8 @@ fn separate_peers() -> PeerPolicy {
     PeerPolicy::default()
         .allow(TRAINING, Role::Launcher { vm_id: TRAINING_VM })
         .and_then(|policy| policy.allow(DESKTOP, Role::Launcher { vm_id: DESKTOP_VM }))
-        .and_then(|policy| policy.allow(HOST, Role::OwnerHost))
+        .and_then(|policy| policy.allow(HOST_DEMAND, Role::HostDemand))
+        .and_then(|policy| policy.allow(HOST_USE, Role::HostUse))
         .and_then(|policy| policy.allow(ADAPTER, Role::Adapter))
         .unwrap()
 }
@@ -219,7 +222,7 @@ fn demand_gpu0(broker: &Broker, grace_ms: u64) -> u64 {
         device_id: "gpu0".into(),
         grace_ms,
     };
-    match broker.handle(HOST, &request) {
+    match broker.handle(HOST_DEMAND, &request) {
         Ok(Reply::Demand { demand, .. }) => demand,
         other => panic!("no demand: {other:?}"),
     }
@@ -227,7 +230,9 @@ fn demand_gpu0(broker: &Broker, grace_ms: u64) -> u64 {
 
 fn status(broker: &Broker, device: &str) -> Reply {
     let device_id = device.into();
-    broker.handle(HOST, &Request::Status { device_id }).unwrap()
+    broker
+        .handle(HOST_DEMAND, &Request::Status { device_id })
+        .unwrap()
 }
 
 fn confirm(demand: u64) -> Request {
@@ -332,26 +337,144 @@ fn every_operation_is_forbidden_to_every_other_role() {
                 device_id: device_id(),
                 grace_ms: 0,
             },
-            vec![HOST],
+            vec![HOST_DEMAND],
         ),
         (
             Request::Status {
                 device_id: device_id(),
             },
-            vec![HOST, ADAPTER],
+            vec![HOST_DEMAND, HOST_USE, ADAPTER],
         ),
         (confirm(0), vec![ADAPTER]),
-        (allow_takeover(0, DESKTOP_VM), vec![HOST]),
-        (end(0), vec![HOST]),
+        (allow_takeover(0, DESKTOP_VM), vec![HOST_USE]),
+        (end(0), vec![HOST_USE]),
     ];
     for (request, allowed) in cases {
-        for uid in [TRAINING, DESKTOP, HOST, ADAPTER] {
+        for uid in [TRAINING, DESKTOP, HOST_DEMAND, HOST_USE, ADAPTER] {
             let refused = broker.handle(uid, &request) == Err(Refusal::Forbidden);
             assert_eq!(refused, !allowed.contains(&uid), "{uid}: {request:?}");
         }
         for uid in [0, 9999] {
             assert_eq!(broker.handle(uid, &request), Err(Refusal::Unauthorized));
         }
+    }
+}
+
+/// Asserts that the demand principal can neither end the host's use of gpu0 nor give it
+/// to a VM, and that trying leaves the device as it was.
+fn assert_demand_role_cannot_finish(broker: &Broker, demand: u64) {
+    let before = status(broker, "gpu0");
+    for vm_id in [TRAINING_VM, DESKTOP_VM] {
+        assert_eq!(
+            broker.handle(HOST_DEMAND, &allow_takeover(demand, vm_id)),
+            Err(Refusal::Forbidden)
+        );
+    }
+    assert_eq!(
+        broker.handle(HOST_DEMAND, &end(demand)),
+        Err(Refusal::Forbidden)
+    );
+    assert_eq!(status(broker, "gpu0"), before);
+}
+
+#[test]
+fn the_demand_role_cannot_end_host_use_or_allow_a_takeover() {
+    for takeover in [false, true] {
+        let host = Host::new();
+        let broker = host.initialize(separate_peers()).unwrap();
+        let demand = demand_gpu0(&broker, 0);
+        assert_eq!(
+            status(&broker, "gpu0"),
+            Reply::AwaitingQuiescence { demand }
+        );
+        assert_demand_role_cannot_finish(&broker, demand);
+
+        // Only the role protects a confirmed device: the ledger would now permit both.
+        broker.handle(ADAPTER, &confirm(demand)).unwrap();
+        assert_eq!(status(&broker, "gpu0"), Reply::HostReady { demand });
+        assert_demand_role_cannot_finish(&broker, demand);
+
+        let (request, after) = if takeover {
+            let vm_id = DESKTOP_VM;
+            (
+                allow_takeover(demand, vm_id),
+                Reply::TakeoverAllowed { demand, vm_id },
+            )
+        } else {
+            (end(demand), Reply::Free)
+        };
+        assert_eq!(broker.handle(HOST_USE, &request), Ok(Reply::Done));
+        assert_eq!(status(&broker, "gpu0"), after);
+    }
+}
+
+#[test]
+fn the_demand_role_is_enforced_for_the_kernel_reported_uid() {
+    let host = Host::new();
+    let policy = PeerPolicy::default()
+        .allow(host.uid(), Role::HostDemand)
+        .and_then(|policy| policy.allow(host.uid() + 1, Role::Adapter))
+        .unwrap();
+    let broker = Arc::new(host.initialize(policy).unwrap());
+    let _server = BrokerServer::start(Arc::clone(&broker), host.socket()).unwrap();
+
+    assert_eq!(
+        host.send_raw(b"fole-broker/1 demand gpu0 0\n"),
+        "ok demand 0 idle\n"
+    );
+    for state in ["awaiting-quiescence", "host-ready"] {
+        for request in ["end gpu0 0", "allow-takeover gpu0 0 2", "confirm gpu0 0"] {
+            assert_eq!(
+                host.send_raw(format!("fole-broker/1 {request}\n").as_bytes()),
+                "error forbidden\n",
+                "{state}: {request}"
+            );
+        }
+        assert_eq!(
+            host.send_raw(b"fole-broker/1 status gpu0\n"),
+            format!("ok {state} 0\n")
+        );
+        // A test cannot change its UID, so the adapter skips the socket.
+        broker.handle(host.uid() + 1, &confirm(0)).unwrap();
+    }
+}
+
+#[test]
+fn the_host_use_role_is_enforced_for_the_kernel_reported_uid() {
+    let host = Host::new();
+    let other = host.uid() + 1;
+    let policy = PeerPolicy::default()
+        .allow(host.uid(), Role::HostUse)
+        .and_then(|policy| policy.allow(other, Role::HostDemand))
+        .and_then(|policy| policy.allow(other, Role::Adapter))
+        .unwrap();
+    let broker = Arc::new(host.initialize(policy).unwrap());
+    let _server = BrokerServer::start(Arc::clone(&broker), host.socket()).unwrap();
+    for request in ["demand gpu0 0", "confirm gpu0 0"] {
+        assert_eq!(
+            host.send_raw(format!("fole-broker/1 {request}\n").as_bytes()),
+            "error forbidden\n"
+        );
+    }
+    let demand = Request::Demand {
+        device_id: "gpu0".into(),
+        grace_ms: 0,
+    };
+    broker.handle(other, &demand).unwrap();
+    broker.handle(other, &confirm(0)).unwrap();
+
+    // It learns the identity from the status, since another peer sent the demand.
+    for (request, reply) in [
+        ("status gpu0", "ok host-ready 0\n"),
+        ("allow-takeover gpu0 0 2", "ok done\n"),
+        ("status gpu0", "ok takeover-allowed 0 2\n"),
+        ("end gpu0 0", "ok done\n"),
+        ("status gpu0", "ok free\n"),
+    ] {
+        assert_eq!(
+            host.send_raw(format!("fole-broker/1 {request}\n").as_bytes()),
+            reply
+        );
     }
 }
 
@@ -1000,7 +1123,7 @@ fn a_demand_blocks_the_device_until_exit_and_quiescence() {
         Err(Refusal::VmMayBeRunning)
     );
     assert_eq!(
-        broker.handle(HOST, &end(demand)),
+        broker.handle(HOST_USE, &end(demand)),
         Err(Refusal::HostNotReady)
     );
 
@@ -1026,7 +1149,7 @@ fn a_demand_blocks_the_device_until_exit_and_quiescence() {
         broker.handle(DESKTOP, &reserve(DESKTOP_VM, 'b', &["gpu0"])),
         Err(Refusal::HostReserved)
     );
-    assert_eq!(broker.handle(HOST, &end(demand)), Ok(Reply::Done));
+    assert_eq!(broker.handle(HOST_USE, &end(demand)), Ok(Reply::Done));
     assert_eq!(status(&broker, "gpu0"), Reply::Free);
 }
 
@@ -1050,7 +1173,10 @@ fn a_repeated_demand_keeps_its_identity_and_deadline() {
         device_id: "gpu1".into(),
         grace_ms: 5001,
     };
-    assert_eq!(broker.handle(HOST, &too_long), Err(Refusal::GraceTooLong));
+    assert_eq!(
+        broker.handle(HOST_DEMAND, &too_long),
+        Err(Refusal::GraceTooLong)
+    );
     assert_eq!(status(&broker, "gpu1"), Reply::Free);
 }
 
@@ -1100,13 +1226,13 @@ fn only_the_vm_named_by_the_host_can_take_over() {
     let broker = host.initialize(separate_peers()).unwrap();
     let demand = demand_gpu0(&broker, 0);
     let allow = allow_takeover(demand, DESKTOP_VM);
-    assert_eq!(broker.handle(HOST, &allow), Err(Refusal::HostNotReady));
+    assert_eq!(broker.handle(HOST_USE, &allow), Err(Refusal::HostNotReady));
     broker.handle(ADAPTER, &confirm(demand)).unwrap();
     assert_eq!(
-        broker.handle(HOST, &allow_takeover(demand + 1, DESKTOP_VM)),
+        broker.handle(HOST_USE, &allow_takeover(demand + 1, DESKTOP_VM)),
         Err(Refusal::DemandMismatch)
     );
-    assert_eq!(broker.handle(HOST, &allow), Ok(Reply::Done));
+    assert_eq!(broker.handle(HOST_USE, &allow), Ok(Reply::Done));
 
     assert_eq!(
         broker.handle(TRAINING, &reserve(TRAINING_VM, 'a', &["gpu0"])),
@@ -1147,7 +1273,7 @@ fn a_new_demand_withdraws_an_unused_takeover() {
     let demand = demand_gpu0(&broker, 0);
     broker.handle(ADAPTER, &confirm(demand)).unwrap();
     broker
-        .handle(HOST, &allow_takeover(demand, DESKTOP_VM))
+        .handle(HOST_USE, &allow_takeover(demand, DESKTOP_VM))
         .unwrap();
 
     let next = demand_gpu0(&broker, 0);
@@ -1167,7 +1293,7 @@ fn late_messages_for_a_host_ready_demand_do_not_act_on_the_next_one() {
         let old = host_ready_gpu0(&broker);
         if takeover {
             broker
-                .handle(HOST, &allow_takeover(old, DESKTOP_VM))
+                .handle(HOST_USE, &allow_takeover(old, DESKTOP_VM))
                 .unwrap();
         }
 
@@ -1175,10 +1301,10 @@ fn late_messages_for_a_host_ready_demand_do_not_act_on_the_next_one() {
 
         assert!(new > old);
         for late in [end(old), allow_takeover(old, DESKTOP_VM)] {
-            assert_eq!(broker.handle(HOST, &late), Err(Refusal::DemandMismatch));
+            assert_eq!(broker.handle(HOST_USE, &late), Err(Refusal::DemandMismatch));
             assert_eq!(status(&broker, "gpu0"), Reply::HostReady { demand: new });
         }
-        assert_eq!(broker.handle(HOST, &end(new)), Ok(Reply::Done));
+        assert_eq!(broker.handle(HOST_USE, &end(new)), Ok(Reply::Done));
         assert_eq!(status(&broker, "gpu0"), Reply::Free);
     }
 }
@@ -1200,7 +1326,10 @@ fn the_identity_of_a_renewed_demand_is_saved_before_it_is_answered() {
         device_id: "gpu0".into(),
         grace_ms: 0,
     };
-    assert_eq!(broker.handle(HOST, &request), Err(Refusal::Unavailable));
+    assert_eq!(
+        broker.handle(HOST_DEMAND, &request),
+        Err(Refusal::Unavailable)
+    );
 }
 
 #[test]
@@ -1220,7 +1349,7 @@ fn a_new_demand_holds_the_device_in_every_order_with_a_late_end_or_takeover() {
             scope.spawn(|| {
                 start.wait();
                 // Done if it was first, refused if the new demand was.
-                let result = broker.handle(HOST, &late);
+                let result = broker.handle(HOST_USE, &late);
                 assert!(matches!(
                     result,
                     Ok(Reply::Done) | Err(Refusal::DemandMismatch)
@@ -1243,7 +1372,106 @@ fn a_new_demand_holds_the_device_in_every_order_with_a_late_end_or_takeover() {
             Err(Refusal::HostReserved)
         );
         broker.handle(ADAPTER, &confirm(new)).unwrap();
-        broker.handle(HOST, &end(new)).unwrap();
+        broker.handle(HOST_USE, &end(new)).unwrap();
+    }
+}
+
+#[test]
+fn no_vm_can_reserve_between_the_release_and_the_end_of_host_use() {
+    let host = Host::new();
+    let broker = host.initialize(separate_peers()).unwrap();
+    train(&broker, 'a');
+    let demand = demand_gpu0(&broker, 0);
+    host.vms.set(TRAINING_VM, VmEvidence::Exited);
+    // The previous VM may start another attempt until it gives the device up. The
+    // adapter cannot confirm meanwhile, although no process of the VM exists.
+    let generation = train(&broker, 'b');
+    assert_eq!(
+        broker.handle(ADAPTER, &confirm(demand)),
+        Err(Refusal::VmMayBeRunning)
+    );
+    broker
+        .handle(TRAINING, &abandon(TRAINING_VM, 'b', generation))
+        .unwrap();
+
+    // From here on the adapter can examine the device: nobody gets it under this demand.
+    let assert_held = || {
+        for (uid, vm_id) in [(TRAINING, TRAINING_VM), (DESKTOP, DESKTOP_VM)] {
+            assert_eq!(
+                broker.handle(uid, &reserve(vm_id, 'c', &["gpu0"])),
+                Err(Refusal::HostReserved)
+            );
+        }
+    };
+    assert_held();
+    assert_eq!(
+        broker.handle(HOST_USE, &end(demand)),
+        Err(Refusal::HostNotReady)
+    );
+    broker.handle(ADAPTER, &confirm(demand)).unwrap();
+    assert_held();
+    broker.handle(HOST_USE, &end(demand)).unwrap();
+
+    // A confirmation of the earlier demand says nothing about a later VM.
+    let generation = train(&broker, 'c');
+    let next = demand_gpu0(&broker, 0);
+    broker
+        .handle(TRAINING, &abandon(TRAINING_VM, 'c', generation))
+        .unwrap();
+    assert_eq!(
+        broker.handle(ADAPTER, &confirm(demand)),
+        Err(Refusal::DemandMismatch)
+    );
+    assert_eq!(
+        status(&broker, "gpu0"),
+        Reply::AwaitingQuiescence { demand: next }
+    );
+}
+
+/// The broker's lock decides the order. A confirmation is accepted only after the release,
+/// and no reservation succeeds after that.
+#[test]
+fn a_confirmation_racing_with_a_new_reservation_never_shares_the_device() {
+    let host = Host::new();
+    let broker = host.initialize(separate_peers()).unwrap();
+    host.vms.set(TRAINING_VM, VmEvidence::Exited);
+    for _ in 0..40 {
+        train(&broker, 'a');
+        let demand = demand_gpu0(&broker, 0);
+        let start = Barrier::new(3);
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                let generation = train(&broker, 'b');
+                broker
+                    .handle(TRAINING, &abandon(TRAINING_VM, 'b', generation))
+                    .unwrap();
+                assert_eq!(
+                    broker.handle(TRAINING, &reserve(TRAINING_VM, 'c', &["gpu0"])),
+                    Err(Refusal::HostReserved)
+                );
+            });
+            scope.spawn(|| {
+                start.wait();
+                // Busy before the release, and reserved for the host after it.
+                let result = broker.handle(DESKTOP, &reserve(DESKTOP_VM, 'd', &["gpu0"]));
+                assert!(!is_lease(&result), "{result:?}");
+            });
+            start.wait();
+            match broker.handle(ADAPTER, &confirm(demand)) {
+                Ok(Reply::Done) => {
+                    assert_eq!(status(&broker, "gpu0"), Reply::HostReady { demand });
+                }
+                refused => {
+                    assert_eq!(refused, Err(Refusal::VmMayBeRunning));
+                }
+            }
+        });
+
+        broker.handle(ADAPTER, &confirm(demand)).unwrap();
+        assert_eq!(status(&broker, "gpu0"), Reply::HostReady { demand });
+        broker.handle(HOST_USE, &end(demand)).unwrap();
     }
 }
 
@@ -1290,7 +1518,7 @@ fn a_restart_drops_confirmations_and_takeovers() {
     let demand = demand_gpu0(&broker, 0);
     broker.handle(ADAPTER, &confirm(demand)).unwrap();
     broker
-        .handle(HOST, &allow_takeover(demand, DESKTOP_VM))
+        .handle(HOST_USE, &allow_takeover(demand, DESKTOP_VM))
         .unwrap();
     drop(broker);
 

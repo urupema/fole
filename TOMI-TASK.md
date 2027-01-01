@@ -1531,3 +1531,22 @@ RED: six new contract tests and the updated process test failed against the earl
 
 Limits: two launchers of one VM that overlap before QEMU is visible can replace each other's
 lease. See "Limits" in `docs/architecture.md`. Not committed.
+
+## Separate broker roles for demand and host use (2026-12-31)
+
+Contract: `Role::OwnerHost` is replaced by `HostDemand` (`demand`, `status`) and `HostUse`
+(`end`, `allow-takeover`, `status`). A demand principal cannot end host use or allow a takeover,
+also not after the adapter's confirmation. `Adapter` is unchanged.
+
+Files: `src/broker.rs`, `src/broker/protocol.rs`, `tests/broker_contract.rs`,
+`docs/architecture.md`, `.aicp`, and this record. The wire and state formats are unchanged.
+Fole has no policy parser or command; consumers map their own configuration to `Role`.
+
+RED: four role tests failed against a stub that gave both roles the former authority. After the
+confirmation, the demand UID's `allow-takeover` was answered `Ok(Done)`. The two tests of the
+order of confirmation and reservation passed at once, because the broker's lock already
+guaranteed it; they fail if the owner check in `confirm` is removed.
+
+Limits: a UID with both roles has both authorities. The broker cannot check when the adapter
+began to examine the device. See "Confirmation and new reservations" in `docs/architecture.md`.
+Not committed.

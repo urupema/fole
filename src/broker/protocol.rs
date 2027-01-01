@@ -99,19 +99,22 @@ pub enum Request {
         demand: u64,
         outcome: CheckpointOutcome,
     },
-    /// Owner host: demand a device, whether or not a VM owns it.
+    /// Host demand: demand a device, whether or not a VM owns it.
     Demand { device_id: String, grace_ms: u64 },
-    /// Owner host or adapter: read the state of a device.
+    /// Host demand, host use, or adapter: read the state of a device.
     Status { device_id: String },
     /// Adapter: state that a demanded device is quiesced and safe for the host.
+    ///
+    /// Start examining the device only after [`Reply::AwaitingQuiescence`], and name the
+    /// demand from that reply. No VM can get the device under that demand from then on.
     Confirm { device_id: String, demand: u64 },
-    /// Owner host: state that host use has ended and let one VM take the device.
+    /// Host use: state that host use has ended and let one VM take the device.
     AllowTakeover {
         device_id: String,
         demand: u64,
         vm_id: u64,
     },
-    /// Owner host: state that host use has ended and free the device.
+    /// Host use: state that host use has ended and free the device.
     End { device_id: String, demand: u64 },
 }
 

@@ -1305,6 +1305,58 @@ fn recovered_vm_on_an_idle_reserved_device_blocks_confirmation_until_released() 
     assert_eq!(confirm(), Ok(()));
 }
 
+/// A restarted manager can discover that another VM than the preempted one uses the
+/// device. The preempted VM's exit and release say nothing about that VM.
+#[test]
+fn recovered_vm_on_a_preempted_device_blocks_confirmation_until_released() {
+    let (mut preempted, ledger) = running_manager(Backend::default(), &Store::default());
+    let demand = demand_with_grace(&ledger, "gpu0", Duration::ZERO);
+    assert_eq!(
+        preempted.enforce_host_demand("gpu0", demand.deadline),
+        Ok(PreemptionAction::AwaitQuiescence)
+    );
+    preempted.release_devices(VM).unwrap();
+
+    let store = persisted(VmState::Running, vec![assignment("gpu0")]);
+    store.snapshot.borrow_mut().as_mut().unwrap().vms[0].vm_id = OTHER_VM;
+    let mut restarted = recover(
+        Backend {
+            active: BTreeSet::from([OTHER_VM]),
+            fail_stop: true,
+            ..Backend::default()
+        },
+        &store,
+        &ledger,
+    );
+    assert_eq!(restarted.state(OTHER_VM), Some(VmState::Stopping));
+    assert!(restarted.backend().active.contains(&OTHER_VM));
+    let confirm = || {
+        ledger
+            .lock()
+            .unwrap()
+            .confirm_quiesced("gpu0", VM, demand.id)
+    };
+    let in_use = Err(PreemptionError::DeviceAssigned {
+        device_id: "gpu0".into(),
+        vm_id: OTHER_VM,
+    });
+
+    // A retry is no better than the first attempt.
+    for _ in 0..2 {
+        assert_eq!(confirm(), in_use);
+        assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+    }
+
+    restarted.backend_mut().fail_stop = false;
+    restarted.stop_immediately(OTHER_VM).unwrap();
+    assert!(restarted.backend().active.is_empty());
+    assert_eq!(confirm(), in_use);
+    restarted.release_devices(OTHER_VM).unwrap();
+    assert!(!ledger.lock().unwrap().is_host_ready("gpu0"));
+    assert_eq!(confirm(), Ok(()));
+    assert!(ledger.lock().unwrap().is_host_ready("gpu0"));
+}
+
 /// The ledger owner may belong to another manager, which has to stop it.
 #[test]
 fn enforcing_an_idle_reservation_reports_an_owner_this_manager_does_not_know() {

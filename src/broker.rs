@@ -5,7 +5,7 @@
 //! Each process with its own `HypervisorManager` has its own
 //! [`DeviceAssignmentLedger`], so those ledgers alone cannot stop two processes from
 //! using one device. The [`Broker`] owns the single shared ledger. Launchers reserve
-//! devices from it before they start a VM, and the owner host demands them back.
+//! devices from it before they start a VM, and the host demands them back.
 //!
 //! Peers are identified by the UID that the kernel recorded for their connection.
 //! Nothing in a message is used as an identity. Every doubt keeps a device blocked:
@@ -53,8 +53,12 @@ pub enum Role {
         /// Unique among all VMs that use the broker.
         vm_id: u64,
     },
-    /// Demand devices, end host use, and choose the VM that takes over.
-    OwnerHost,
+    /// Demand devices for the host and read their state. This role cannot give a device
+    /// back or to a VM.
+    HostDemand,
+    /// End the host's use of a device, or choose the VM that takes it over, and read its
+    /// state. It cannot demand a device. A UID with both host roles has the authority of both.
+    HostUse,
     /// Confirm that a demanded device is quiesced.
     Adapter,
 }
@@ -112,12 +116,11 @@ impl PeerPolicy {
             | Request::Checkpoint { vm_id, .. } => {
                 roles.contains(&Role::Launcher { vm_id: *vm_id })
             }
-            Request::Demand { .. } | Request::AllowTakeover { .. } | Request::End { .. } => {
-                roles.contains(&Role::OwnerHost)
-            }
-            Request::Status { .. } => {
-                roles.contains(&Role::OwnerHost) || roles.contains(&Role::Adapter)
-            }
+            Request::Demand { .. } => roles.contains(&Role::HostDemand),
+            Request::AllowTakeover { .. } | Request::End { .. } => roles.contains(&Role::HostUse),
+            Request::Status { .. } => [Role::HostDemand, Role::HostUse, Role::Adapter]
+                .iter()
+                .any(|role| roles.contains(role)),
             Request::Confirm { .. } => roles.contains(&Role::Adapter),
         };
         allowed.then_some(()).ok_or(Refusal::Forbidden)
@@ -215,6 +218,9 @@ struct State {
 /// Decides every request on the devices of one host, one at a time.
 pub struct Broker {
     policy: PeerPolicy,
+    /// The only owner of leases, demands, and confirmations. Each request holds this lock
+    /// from its checks until its change is saved, so a confirmation and a reservation
+    /// cannot interleave.
     state: Mutex<State>,
 }
 
@@ -617,7 +623,11 @@ impl State {
         })
     }
 
-    /// Stricter than the ledger, which accepts a confirmation while a VM owns the device.
+    /// Stricter than the ledger, which accepts a confirmation while the preempted VM still
+    /// owns the device.
+    ///
+    /// Once no VM owns a demanded device, none can reserve it before the demand is confirmed
+    /// and [`Role::HostUse`] ends it or allows a takeover. A later demand has another identity.
     fn confirm(&mut self, device_id: &str, demand: u64) -> Result<Reply, Refusal> {
         let hold = self.demanded(device_id, demand)?;
         let (id, preempted) = (hold.id, hold.preempted);
